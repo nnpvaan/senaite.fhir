@@ -2,9 +2,11 @@
 
 from senaite.core.api import dtime
 from senaite.fhir import api as fapi
+from senaite.fhir.config import CLIENT_SAMPLE_ID_SYSTEM
 from senaite.fhir.converter import get_by_key
 from senaite.fhir.datatype.codeableconcept import CodeableConcept
 from senaite.fhir.datatype.codeablereference import CodeableReference
+from senaite.fhir.datatype.identifier import Identifier
 from senaite.fhir.interfaces import ISpecimenResource
 from senaite.fhir.resource import FHIRResource
 from zope.interface import implementer
@@ -12,6 +14,8 @@ from zope.interface import implementer
 
 @implementer(ISpecimenResource)
 class SpecimenResource(FHIRResource):
+
+    external_id_system = CLIENT_SAMPLE_ID_SYSTEM
 
     @property
     def type(self):
@@ -21,6 +25,14 @@ class SpecimenResource(FHIRResource):
     @property
     def collection(self):
         return self.get("collection")
+
+    @property
+    def identifier(self):
+        """Returns the Identifier(s) that identify this specimen across
+        multiple systems
+        """
+        data = self.get("identifier") or []
+        return [Identifier(item) for item in data]
 
     @property
     def collectedDateTime(self):

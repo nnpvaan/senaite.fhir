@@ -1,15 +1,26 @@
 # -*- coding: utf-8 -*-
 from bika.lims.interfaces import IAnalysisRequest
+from senaite.fhir.config import CLIENT_EXTENSION_URL
+from senaite.fhir.config import CLIENT_SAMPLE_ID_SYSTEM
+from senaite.fhir.barcode import get_barcode_extension
 from senaite.fhir.config import DEFAULT_REPORT_PROFILE_CODE
+from senaite.fhir.config import SAMPLE_ID_SYSTEM
+from senaite.fhir.config import SECONDARY_RESOURCES_KEY
+from senaite.fhir.config import SPECIMEN_STATUSES
 from senaite.fhir.converter import first_by
+from senaite.fhir.converter import ResourceToContent
 from senaite.fhir.converter import to_fhir_datetime
 from senaite.fhir.converter import to_fhir_profile_url
+from senaite.fhir.converter import to_fhir_identifier as to_fhir_id
+from senaite.fhir.converter.person import ResourceToPerson
+from senaite.fhir.exceptions import ReferenceValidationError
 from senaite.fhir.exceptions import ServiceRequestValidationError
 from senaite.fhir.interfaces import IContentActionToFHIR
 from senaite.fhir.interfaces import IContentToFHIR
 from senaite.fhir.interfaces import IFHIRToContent
 from senaite.fhir.interfaces import IServiceRequestResource
-from senaite.fhir.resource.servicerequestrevoked import ServiceRequestRevokedResource  # noqa: E501
+from senaite.fhir.resource.servicerequestrevoked import (
+    ServiceRequestRevokedResource)
 from senaite.fhir.resource.specimen import SpecimenResource
 from zope.component import adapter
 from zope.interface import implementer
@@ -87,6 +98,7 @@ class AnalysisRequestToSpecimen(object):
         data = {
             "resourceType": "Specimen",
             "id": specimen_id,
+            "status": self.get_status(),
             "type": {
                 "coding": [{
                     "system": system,
@@ -117,21 +129,65 @@ class AnalysisRequestToSpecimen(object):
         if collection:
             data["collection"] = collection
 
+        identifiers = [
+            to_fhir_id(SAMPLE_ID_SYSTEM, ar.getId(), use="usual"),
+        ]
+        client_sample_id = ar.getClientSampleID()
+        if client_sample_id:
+            identifiers.append(
+                to_fhir_id(
+                    CLIENT_SAMPLE_ID_SYSTEM,
+                    client_sample_id,
+                    use="secondary",
+                )
+            )
+        data["identifier"] = identifiers
+        data["extension"] = [get_barcode_extension(ar.getId())]
+
         return SpecimenResource(data)
+
+    def get_status(self):
+        """Returns the FHIR Specimen status that maps to the current status
+        of the Sample, as defined in `SPECIMEN_STATUSES`
+
+        Falls back to the default status (the one keyed as `None`) when the
+        status of the Sample has no explicit mapping
+
+        :returns: available | unavailable | unsatisfactory | entered-in-error
+        """
+        status = api.get_review_status(self.context)
+        mapping = dict(SPECIMEN_STATUSES)
+        fhir_status = mapping.get(status)
+        if fhir_status:
+            return fhir_status
+        # return default (None as the key)
+        return mapping.get(None)
 
 
 @adapter(IServiceRequestResource)
 @implementer(IFHIRToContent)
-class ResourceToAnalysisRequest(object):
+class ResourceToAnalysisRequest(ResourceToContent):
 
-    def __init__(self, resource):
-        self.resource = resource
+    def validate_identifiers(self):
+        """Raises a ResourceValidationError if the ServiceRequest carries any
+        identifier, or if the identifiers of its Specimen do not follow the
+        identifiers pattern
+        """
+        # the ServiceRequest supports no external identifier, so it cannot
+        # carry any identifier at all
+        super(ResourceToAnalysisRequest, self).validate_identifiers()
+
+        specimen = self.get_specimen()
+        if specimen:
+            fapi.validate_identifiers(specimen)
 
     def to_content_dict(self):
         # TODO We don't validate category + SNOMED code (is necessary?)
+        self.validate()
 
         sample_type = self.get_sample_type()
         client = self.get_client()
+        client_sample_id = self.get_client_sample_id()
         contact = self.get_requester()
         specs = self.get_specifications()
         sample_point = self.get_sample_point()
@@ -139,9 +195,6 @@ class ResourceToAnalysisRequest(object):
         profile = self.get_profile()
         services = self.get_services()
         priority = self.get_priority()
-
-        external_id = self.resource.get_external_id()
-        client_sample_id = external_id.value if external_id else None
 
         data = {
             "portal_type": "AnalysisRequest",
@@ -163,16 +216,44 @@ class ResourceToAnalysisRequest(object):
         # update with patient information
         patient_info = self.get_patient_info()
         data.update(patient_info)
+
+        # link the Specimen to the sample as a secondary resource, as there
+        # is no counterpart content type in senaite for "Specimen"
+        data[SECONDARY_RESOURCES_KEY] = [self.get_specimen()]
+
         return data
 
     def get_reference(self, key):
+        """Returns the single Reference the resource holds under the given key
+
+        The references resolved through this helper are all 1..1 in the SENAITE
+        profiles, so a missing reference and a repeated one are both violations
+        of the profile rather than internal errors, and are reported back as an
+        OperationOutcome.
+
+        :param key: name of the reference element, e.g. ``"specimen"``
+        :returns: the Reference data type
+        :raises ServiceRequestValidationError: if missing or repeated
+        """
+        expression = "%s.%s" % (self.resource.resourceType, key)
+
         ref = getattr(self.resource, key, None)
         if not ref:
-            raise ValueError("%r: %s is missing" % (self.resource, key))
+            raise ServiceRequestValidationError(
+                "%s is required" % expression,
+                expression=[expression],
+                code="required",
+            )
+
         if api.is_list(ref):
             if len(ref) > 1:
-                raise ValueError("%r: More than one %s" % (self.resource, key))
+                raise ServiceRequestValidationError(
+                    "%s accepts a single reference only" % expression,
+                    expression=[expression],
+                    code="structure",
+                )
             return ref[0]
+
         return ref
 
     def get_reference_obj(self, key, **kwargs):
@@ -180,18 +261,57 @@ class ResourceToAnalysisRequest(object):
         uid = ref.UID()
         return api.get_object_by_uid(uid, default=None)
 
-    def get_bundle_sibling(self, ref):
+    def resolve_reference(self, key, resource_type, allow_existing=True):
+        """Resolves the single Reference the resource holds under the given
+        key (see ``get_reference``), either to the FHIR resource of the entry
+        of the bundle it points to (``urn:uuid:<id>``), or to the existing
+        object it points to (``{Resource}/{id}``)
+
+        :param key: name of the reference element, e.g. ``"subject"``
+        :param resource_type: the resource type the reference must point to
+        :param allow_existing: whether a reference to an existing object is
+            valid
+        :returns: the FHIR resource of the bundle entry, or the object
+        :raises ResourceValidationError: if missing, repeated or unresolvable
+        """
+        ref = self.get_reference(key)
+        expression = self.get_reference_expression(key)
+        return fapi.resolve_reference(self.resource, ref, resource_type,
+                                      expression,
+                                      allow_existing=allow_existing)
+
+    def get_reference_expression(self, path):
+        """Returns the FHIRPath expression of the reference held under the
+        given path, from the entry of this resource in its bundle, e.g.
+        ``Bundle.entry[4].resource.subject.reference``
+        """
         bundle = self.resource.get("_bundle")
-        if not bundle:
-            return None
-        return bundle.first_entry("id", str(ref.UUID()))
+        index = bundle.get_entry_index(self.resource) if bundle else None
+        if index is None:
+            base = self.resource.resourceType
+        else:
+            base = "Bundle.entry[%s].resource" % index
+        return "%s.%s.reference" % (base, path)
+
+    @memoize
+    def get_specimen(self):
+        """Returns the Specimen resource of this ServiceRequest
+
+        ``ServiceRequest.specimen`` is 1..1 in the SenaiteServiceRequest
+        profile, so ``get_reference`` rejects both a missing and a repeated
+        reference:
+        https://fhir.senaite.org/StructureDefinition-SenaiteServiceRequest.html
+        """
+        # a Specimen is persisted along with the sample created for it, so
+        # it can only be a new one, from the same bundle
+        return self.resolve_reference("specimen", "Specimen",
+                                      allow_existing=False)
 
     @memoize
     def get_sample_type(self):
         """Returns the SampleType object associated to this ServiceRequest
         """
-        ref = self.resource.specimen[0]
-        sibling = self.get_bundle_sibling(ref)
+        sibling = self.get_specimen()
         obj = fapi.find_object_for(sibling, default=None)
         if obj:
             return obj
@@ -205,54 +325,75 @@ class ResourceToAnalysisRequest(object):
     def get_requester(self):
         """Returns the contact who requested the sample
         """
-        # Try with the reference UID first
-        ref = self.get_reference("requester")
-        uid = ref.UID()
-        obj = fapi.get_object(uid, default=None)
-        if obj:
-            return obj
+        # an existing contact (Practitioner/<id>) or a bundle entry
+        sibling = self.resolve_reference("requester", "Practitioner")
+        if not fapi.is_fhir_resource(sibling):
+            # the contact must belong to the client of the sample
+            client = self.get_client()
+            if api.get_uid(api.get_parent(sibling)) != api.get_uid(client):
+                reference = self.get_reference("requester").reference
+                raise ReferenceValidationError(
+                    "%s is not a contact of the Client of this "
+                    "ServiceRequest" % reference,
+                    self.get_reference_expression("requester"),
+                    code="business-rule", coding="MSG_LOCAL_FAIL")
+            return sibling
 
-        # get the sibling from the bundle, if any
-        sibling = self.get_bundle_sibling(ref)
-        if not sibling:
-            raise ValueError("%r: No Client for %s" % (self.resource, uid))
+        # search the counterpart contact of the practitioner, by its external
+        # id (use=secondary) within the client (see ContactFinder)
+        contact = fapi.find_object_for(sibling, default=None)
+        if contact:
+            return contact
 
-        # TODO Consider to add a search function in fapi and use adapters
-        # search by practitioner ID (use=secondary)
-        contact_id = sibling.get_external_id()
-        if contact_id:
-            # TODO New field External ID in contact to search by
-            query = dict(portal_type="Contact", getExternalID=contact_id)
-            # brains = api.search(query, CONTACT_CATALOG)
-            brains = []
-            if len(brains) == 1:
-                return api.get_object(brains[0])
-
-        # fallback to search by fullname (from the client)
+        # fallback to search by fullname, within the client the sample is
+        # registered for
         client = self.get_client()
-        fullname = sibling.get_fullname()
-        if client and fullname:
-            fullname = sibling.get_fullname()
-            query = {
-                "portal_type": "Contact",
-                "getFullname": fullname,
-                "path": {
-                    "query": "/".join(client.getPhysicalPath()),
-                    "level": 0
-                }
-            }
-            brains = api.search(query, CONTACT_CATALOG)
-            if len(brains) == 1:
-                return api.get_object(brains[0])
+        fullname = self.get_practitioner_fullname(sibling)
+        if fullname:
+            contact = self.search_contact(client, getFullname=fullname)
+            if contact:
+                return contact
 
-        raise ValueError("%r: No Contact for %s" % (self.resource, uid))
+        raise ValueError("%r: No Contact for %r" % (self.resource, sibling))
+
+    def get_practitioner_fullname(self, practitioner):
+        """Returns the fullname of the practitioner, built the same way the
+        fullname of a Contact is (see `Person.getFullname`), or None
+        """
+        if not practitioner.name:
+            return None
+        person = ResourceToPerson(practitioner)
+        names = [
+            person.get_firstname(),
+            person.get_middlename(),
+            person.get_lastname(),
+        ]
+        return " ".join(filter(None, names))
+
+    def search_contact(self, client, **query):
+        """Returns the contact from the given client that matches the query,
+        or None if no contact, or more than one, matches
+        """
+        query.update({
+            "portal_type": "Contact",
+            "path": {
+                "query": api.get_path(client),
+                "level": 0,
+            },
+        })
+        brains = api.search(query, CONTACT_CATALOG)
+        if len(brains) == 1:
+            return api.get_object(brains[0])
+        return None
 
     @memoize
     def get_patient(self):
         """Returns the patient assigned to this ServiceRequest
         """
-        ref = self.resource.subject
-        sibling = self.get_bundle_sibling(ref)
+        # an existing patient (Patient/<id>) or a bundle entry
+        sibling = self.resolve_reference("subject", "Patient")
+        if not fapi.is_fhir_resource(sibling):
+            return sibling
         obj = fapi.find_object_for(sibling, default=None)
         if obj:
             return obj
@@ -262,12 +403,33 @@ class ResourceToAnalysisRequest(object):
     def get_client(self):
         """Returns the client the sample where the sample has to be created
         """
-        ref = self.resource.client
-        sibling = self.get_bundle_sibling(ref)
+        urls = [ext.url for ext in self.resource.extension]
+        path = "extension"
+        if CLIENT_EXTENSION_URL in urls:
+            index = urls.index(CLIENT_EXTENSION_URL)
+            path = "extension[%s].valueReference" % index
+
+        expression = self.get_reference_expression(path)
+
+        # an existing client (Organization/<id>) or a bundle entry
+        sibling = fapi.resolve_reference(self.resource, self.resource.client,
+                                         "Organization", expression)
+        if not fapi.is_fhir_resource(sibling):
+            return sibling
         obj = fapi.find_object_for(sibling, default=None)
         if obj:
             return obj
         raise ValueError("%r: No Client for %r" % (self.resource, sibling))
+
+    @memoize
+    def get_client_sample_id(self):
+        """Returns the client sample id from Specimen
+        """
+        specimen = self.get_specimen()
+        if not specimen:
+            return None
+        external = specimen.get_external_id()
+        return external.value if external else None
 
     @memoize
     def get_specifications(self):
@@ -292,16 +454,14 @@ class ResourceToAnalysisRequest(object):
     def get_date_sampled(self):
         """Returns the date when the specimen was collected
         """
-        ref = self.get_reference("specimen")
-        specimen = self.get_bundle_sibling(ref)
+        specimen = self.get_specimen()
         return specimen.collectedDateTime
 
     @memoize
     def get_sample_point(self):
         """Returns the sample point from where this specimen was collected
         """
-        ref = self.get_reference("specimen")
-        specimen = self.get_bundle_sibling(ref)
+        specimen = self.get_specimen()
         if not specimen:
             return None
 
@@ -375,10 +535,12 @@ class ResourceToAnalysisRequest(object):
         if self.is_default_panel():
             if not services:
                 default = DEFAULT_REPORT_PROFILE_CODE.get("coding")[0]
-                msg = ("orderDetail must be present and contain at least one "
-                       "test code when ServiceRequest.code is the default "
-                       "panel ({}). There is no panel definition to fall "
-                       "back on.").format(default.get("code"))
+                msg = (
+                    "orderDetail must be present and contain at least one "
+                    "test code when ServiceRequest.code is the default "
+                    "panel ({}). There is no panel definition to fall "
+                    "back on."
+                ).format(default.get("code"))
 
                 raise ServiceRequestValidationError(
                     message=msg,
@@ -401,10 +563,12 @@ class ResourceToAnalysisRequest(object):
                     api.safe_unicode(test.getProtocolID()),
                     api.safe_unicode(api.get_title(test))
                 ) for test in missing]
-                msg = ("orderDetail is a partial subset of panel {panel_key} "
-                       "({panel_name}). Missing tests: [{tests}]. Either omit "
-                       "orderDetail to use the full panel definition, or "
-                       "include all panel tests.").format(
+                msg = (
+                    "orderDetail is a partial subset of panel "
+                    "{panel_key} ({panel_name}). Missing tests: "
+                    "[{tests}]. Either omit orderDetail to use the "
+                    "full panel definition, or include all panel tests."
+                ).format(
                     panel_key=api.safe_unicode(profile.getProfileKey()),
                     panel_name=api.safe_unicode(api.get_title(profile)),
                     tests=", ".join(tests))

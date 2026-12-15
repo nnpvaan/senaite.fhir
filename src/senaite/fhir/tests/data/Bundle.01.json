@@ -9,7 +9,6 @@
     "fullUrl" : "urn:uuid:ddaf107d-a44d-4b7b-966b-65d82de495cc",
     "resource" : {
       "resourceType" : "Patient",
-      "id" : "ddaf107d-a44d-4b7b-966b-65d82de495cc",
       "meta" : {
         "profile" : ["https://fhir.senaite.org/StructureDefinition/SenaitePatient"]
       },
@@ -19,6 +18,7 @@
       },
       "identifier" : [{
         "use" : "secondary",
+        "system" : "https://fhir.senaite.org/NamingSystem/patient-mrn",
         "value" : "MRN-20394857"
       }],
       "name" : [{
@@ -64,7 +64,6 @@
     "fullUrl" : "urn:uuid:6c248ba7-a4c4-4606-b4a0-efbff71fb902",
     "resource" : {
       "resourceType" : "Organization",
-      "id" : "6c248ba7-a4c4-4606-b4a0-efbff71fb902",
       "meta" : {
         "profile" : ["https://fhir.senaite.org/StructureDefinition/SenaiteOrganization"]
       },
@@ -74,6 +73,7 @@
       },
       "identifier" : [{
         "use" : "secondary",
+        "system" : "https://fhir.senaite.org/NamingSystem/organization-external-id",
         "value" : "ORG-RMH-MEL"
       }],
       "active" : true,
@@ -113,7 +113,6 @@
     "fullUrl" : "urn:uuid:ab1ecb26-1942-4855-a32d-ee82c62e5327",
     "resource" : {
       "resourceType" : "Practitioner",
-      "id" : "ab1ecb26-1942-4855-a32d-ee82c62e5327",
       "meta" : {
         "profile" : ["https://fhir.senaite.org/StructureDefinition/SenaitePractitioner"]
       },
@@ -123,6 +122,7 @@
       },
       "identifier" : [{
         "use" : "secondary",
+        "system" : "https://fhir.senaite.org/NamingSystem/practitioner-external-id",
         "value" : "PRACT-DR-SULLIVAN"
       }],
       "active" : true,
@@ -164,7 +164,6 @@
     "fullUrl" : "urn:uuid:9b8a478f-fd26-4765-8f09-3b3ea0ec6637",
     "resource" : {
       "resourceType" : "Specimen",
-      "id" : "9b8a478f-fd26-4765-8f09-3b3ea0ec6637",
       "meta" : {
         "profile" : ["https://fhir.senaite.org/StructureDefinition/SenaiteSpecimen"]
       },
@@ -172,6 +171,11 @@
         "status" : "generated",
         "div" : "<div xmlns=\"http://www.w3.org/1999/xhtml\"><a name=\"Specimen_9b8a478f-fd26-4765-8f09-3b3ea0ec6637\"> </a><p class=\"res-header-id\"><b>Generated Narrative: Specimen 9b8a478f-fd26-4765-8f09-3b3ea0ec6637</b></p><a name=\"9b8a478f-fd26-4765-8f09-3b3ea0ec6637\"> </a><a name=\"hc9b8a478f-fd26-4765-8f09-3b3ea0ec6637\"> </a><div style=\"display: inline-block; background-color: #d9e0e7; padding: 6px; margin: 4px; border: 1px solid #8da1b4; border-radius: 5px; line-height: 60%\"><p style=\"margin-bottom: 0px\"/><p style=\"margin-bottom: 0px\">Profile: <a href=\"StructureDefinition-SenaiteSpecimen.html\">SenaiteSpecimen</a></p></div><p><b>type</b>: <span title=\"Codes:{http://snomed.info/sct 119364003}\">Serum specimen</span></p><blockquote><p><b>collection</b></p><p><b>collector</b>: <a href=\"Bundle-cafa2ba8-7aad-5d5e-b2c4-752f61f6ec8f.html#Practitioner_ab1ecb26-1942-4855-a32d-ee82c62e5327\">Practitioner Catherine Sullivan (official)</a></p><p><b>collected</b>: 2026-04-08 08:30:00+1000</p><h3>BodySites</h3><table class=\"grid\"><tr><td style=\"display: none\">-</td><td><b>Concept</b></td></tr><tr><td style=\"display: none\">*</td><td><span title=\"Codes:{http://snomed.info/sct 49220004}\">Antecubital fossa</span></td></tr></table></blockquote><p><b>note</b>: </p><blockquote><div><p>Fasting specimen. No visible haemolysis.</p>\n</div></blockquote></div>"
       },
+      "identifier" : [{
+        "use" : "secondary",
+        "system": "https://fhir.senaite.org/NamingSystem/client-sample-id",
+        "value" : "EXT-LIVER-001"
+      }],
       "type" : {
         "coding" : [{
           "system" : "http://snomed.info/sct",
@@ -182,7 +186,7 @@
       },
       "collection" : {
         "collector" : {
-          "reference" : "Practitioner/ab1ecb26-1942-4855-a32d-ee82c62e5327"
+          "reference" : "urn:uuid:ab1ecb26-1942-4855-a32d-ee82c62e5327"
         },
         "collectedDateTime" : "2026-04-08T08:30:00+10:00",
         "bodySite" : {
@@ -209,7 +213,6 @@
     "fullUrl" : "urn:uuid:2d6bb491-6b87-4558-a07f-2d181831e298",
     "resource" : {
       "resourceType" : "ServiceRequest",
-      "id" : "2d6bb491-6b87-4558-a07f-2d181831e298",
       "meta" : {
         "profile" : ["https://fhir.senaite.org/StructureDefinition/SenaiteServiceRequest"]
       },
@@ -222,10 +225,6 @@
         "valueReference" : {
           "reference" : "urn:uuid:6c248ba7-a4c4-4606-b4a0-efbff71fb902"
         }
-      }],
-      "identifier" : [{
-        "use" : "secondary",
-        "value" : "EXT-LIVER-001"
       }],
       "status" : "active",
       "intent" : "order",
@@ -393,14 +392,14 @@
         }]
       }],
       "subject" : {
-        "reference" : "Patient/ddaf107d-a44d-4b7b-966b-65d82de495cc"
+        "reference" : "urn:uuid:ddaf107d-a44d-4b7b-966b-65d82de495cc"
       },
       "requester" : {
-        "reference" : "Practitioner/ab1ecb26-1942-4855-a32d-ee82c62e5327",
+        "reference" : "urn:uuid:ab1ecb26-1942-4855-a32d-ee82c62e5327",
         "type" : "Practitioner"
       },
       "specimen" : [{
-        "reference" : "Specimen/9b8a478f-fd26-4765-8f09-3b3ea0ec6637"
+        "reference" : "urn:uuid:9b8a478f-fd26-4765-8f09-3b3ea0ec6637"
       }],
       "note" : [{
         "text" : "Fasting specimen. Clinician suspects hepatic steatosis. Please process urgently."

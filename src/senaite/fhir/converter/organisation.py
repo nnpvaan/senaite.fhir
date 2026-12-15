@@ -5,7 +5,9 @@ from senaite.core.schema.addressfield import BILLING_ADDRESS
 from senaite.core.schema.addressfield import PHYSICAL_ADDRESS
 from senaite.core.schema.addressfield import POSTAL_ADDRESS
 from senaite.fhir.converter import group_by
+from senaite.fhir.converter import ResourceToContent
 from senaite.fhir.converter import to_content_address
+from senaite.fhir.exceptions import ResourceValidationError
 from senaite.fhir.interfaces import IFHIRToContent
 from senaite.fhir.interfaces import IOrganizationResource
 from zope.component import adapter
@@ -14,20 +16,21 @@ from zope.interface import implementer
 
 @adapter(IOrganizationResource)
 @implementer(IFHIRToContent)
-class ResourceToOrganisation(object):
-
-    def __init__(self, resource):
-        self.resource = resource
+class ResourceToOrganisation(ResourceToContent):
 
     def to_content_dict(self):
+        self.validate()
+
         name = self.get_name()
-        if not name:
-            raise ValueError("%r: No Name" % self.resource)
 
-        data = {"Name": name}
+        # The title of an Organisation is its Name, and core's `api.create`
+        # always sets the title (empty when none is given), which would wipe
+        # the Name. Pass the name as title as well, so it is kept whatever
+        # the order the fields are set in
+        data = {"Name": name, "title": name}
 
-        # Addresses
-        address = self.get_address()
+        # Addresses (an Organization may carry no contact with an address)
+        address = self.get_address() or {}
         if address.get("type") == PHYSICAL_ADDRESS:
             data["PhysicalAddress"] = address
         elif address.get("type") == POSTAL_ADDRESS:
@@ -52,8 +55,26 @@ class ResourceToOrganisation(object):
 
         return data
 
+    def validate(self):
+        """Raises a ResourceValidationError if the resource violates any of
+        the validation rules. The external identifier is required, as it is
+        the only key the Organization is matched to its Client by (the
+        ClientID): without it, every request would create another Client. The
+        name is required, as it is the name of the Client
+        """
+        super(ResourceToOrganisation, self).validate()
+        identifier = self.resource.get_external_id()
+        if not identifier or not identifier.value:
+            raise ResourceValidationError(
+                "Missing external identifier in Organization",
+                expression=["Organization.identifier"], code="invalid")
+        if not self.get_name():
+            raise ResourceValidationError(
+                "Missing name in Organization",
+                expression=["Organization.name"], code="invalid")
+
     def get_name(self):
-        return self.resource.name
+        return (self.resource.name or "").strip()
 
     def get_contact_resource(self):
         return self.resource.contact
