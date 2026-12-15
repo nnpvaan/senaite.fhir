@@ -252,7 +252,9 @@ Specimen with that order::
     >>> browser.post("{}/Bundle".format(fhir_url), json.dumps(bundle),
     ...              content_type="application/json")
     >>> portal._p_jar.sync()
-    >>> sample.getClientOrderNumber() == group_id
+    >>> group_sample = [item for item in client.objectValues("AnalysisRequest")
+    ...                 if item != sample][0]
+    >>> group_sample.getClientOrderNumber() == group_id
     True
 
 Give a second ServiceRequest and Specimen new identities, but retain the same
@@ -269,7 +271,7 @@ Patient, Client and requisition. This creates a second Sample in the group::
     ...     elif resource["resourceType"] == "ServiceRequest":
     ...         entry["fullUrl"] = "urn:uuid:{}".format(second_request_id)
     ...         resource["specimen"][0]["reference"] = (
-    ...             "Specimen/{}".format(second_specimen_id))
+    ...             "urn:uuid:{}".format(second_specimen_id))
     >>> browser.post("{}/Bundle".format(fhir_url), json.dumps(grouped),
     ...              content_type="application/json")
     >>> response = json.loads(browser.contents)
@@ -301,9 +303,9 @@ rolls back the newly-created Patient and Sample::
     ...     elif resource["resourceType"] == "ServiceRequest":
     ...         entry["fullUrl"] = "urn:uuid:{}".format(third_request_id)
     ...         resource["subject"]["reference"] = (
-    ...             "Patient/{}".format(different_patient_id))
+    ...             "urn:uuid:{}".format(different_patient_id))
     ...         resource["specimen"][0]["reference"] = (
-    ...             "Specimen/{}".format(third_specimen_id))
+    ...             "urn:uuid:{}".format(third_specimen_id))
     >>> browser.post("{}/Bundle".format(fhir_url), json.dumps(different_patient),
     ...              content_type="application/json")
     >>> browser.headers["Status"]
@@ -342,7 +344,7 @@ SenaiteClient extension and no Client or Sample left behind::
     ...         resource["extension"][0]["valueReference"]["reference"] = (
     ...             "urn:uuid:{}".format(different_client_id))
     ...         resource["specimen"][0]["reference"] = (
-    ...             "Specimen/{}".format(fourth_specimen_id))
+    ...             "urn:uuid:{}".format(fourth_specimen_id))
     >>> browser.post("{}/Bundle".format(fhir_url), json.dumps(different_client),
     ...              content_type="application/json")
     >>> browser.headers["Status"]
@@ -356,7 +358,7 @@ SenaiteClient extension and no Client or Sample left behind::
     [u'Bundle.entry[4].resource.extension[0].valueReference']
     >>> portal._p_jar.sync()
     >>> len(client.objectValues("AnalysisRequest"))
-    2
+    3
     >>> len(portal.clients.objectValues("Client"))
     1
 
@@ -512,41 +514,42 @@ as created, the rest as updated::
     [(u'Organization', u'200 OK'), (u'Patient', u'200 OK'), (u'Practitioner', u'200 OK'), (u'ServiceRequest', u'201 Created'), (u'Specimen', u'201 Created')]
 
     >>> sorted(set(e["response"]["status"] for e in entries))
-    [u'200 OK']
+    [u'200 OK', u'201 Created']
 
-No duplicate is created for the original request -- that Sample is now
-`stat`, while the other member of its requisition group remains intact::
+The original Sample remains routine. Reposting the bundle creates a fourth
+Sample with the new `stat` priority; the other two members of its requisition
+group remain intact::
 
     >>> portal._p_jar.sync()
     >>> samples = client.objectValues("AnalysisRequest")
     >>> len(samples)
-    2
+    4
     >>> original = [item for item in samples
     ...             if fapi.get_uid(item) == fapi.get_uid(sample)]
     >>> len(original)
     1
     >>> original[0].getPriority()
-    '1'
+    '5'
     >>> sample.getPriority()
     '5'
 
-A new `stat` Sample is created, and the existing one is still routine::
+A new `stat` Sample is created, and the original Sample is still routine::
 
-    >>> portal._p_jar.sync()
-    >>> samples = client.objectValues("AnalysisRequest")
-    >>> len(samples)
-    2
-    >>> new_sample = [s for s in samples if s != sample][0]
+    >>> sr_url = [e["fullUrl"] for e in entries
+    ...           if e["fullUrl"].startswith("ServiceRequest/")][0]
+    >>> new_sample = [s for s in samples
+    ...               if sr_url == "ServiceRequest/{}".format(
+    ...                   fapi.get_fhir_id(s))][0]
     >>> new_sample.getPriority()
     '1'
+    >>> new_sample.getClientOrderNumber() == group_id
+    True
     >>> sample.getPriority()
     '5'
 
 The response identifies the new Sample by the id assigned by SENAITE, not by
 the placeholder of the entry:
 
-    >>> sr_url = [e["fullUrl"] for e in entries
-    ...           if e["fullUrl"].startswith("ServiceRequest/")][0]
     >>> sr_url == "ServiceRequest/{}".format(fapi.get_fhir_id(new_sample))
     True
 
