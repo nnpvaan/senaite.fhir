@@ -5,6 +5,11 @@ Changelog
 ------------------
 
 - #57 Store ServiceRequest requisition as Client Order Number
+- #63 Prevent Contacts of a Client from sharing an external ID
+- #62 Restore the FHIR external ID behavior of Contact after core upgrades
+- #56 Resolve urn:uuid references within the bundle
+- #55 Stop mapping bundle entry fullUrl placeholders to SENAITE objects
+- #60 Ignore the id of a Patient or Observation POSTed outside a bundle
 - #54 Resolve Clients by ClientID only, rejecting duplicates and empty names
 - #52 Fix the creation of a Client from an Organization
 - #49 Preserve request order in transaction response bundles
