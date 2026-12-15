@@ -544,6 +544,16 @@ The storage is created on first access and re-used afterwards::
     ...
     ValueError: Type not supported: <type 'dict'>
 
+A resource without id, e.g. one POSTed on its own, is given the id the object
+already has for its resource type::
+
+    >>> no_id = fapi.to_fhir_resource({"resourceType": "Patient"})
+    >>> fapi.link_fhir_resource(patient, no_id)
+    >>> no_id.id == str(fapi.get_uuid(resource))
+    True
+    >>> fapi.get_fhir_uid(patient) == fapi.get_uid(resource)
+    True
+
 
 create
 ~~~~~~
@@ -653,6 +663,17 @@ So does anything that is neither a SENAITE UID nor a FHIR id::
     ...
     FHIRAPIError: Not Found
     >>> fapi.get_object("not-a-uid", default=None) is None
+    True
+
+A resource without id has no counterpart linked yet, so it is not resolved
+either::
+
+    >>> no_id = fapi.to_fhir_resource({"resourceType": "Patient"})
+    >>> fapi.get_object(no_id)
+    Traceback (most recent call last):
+    ...
+    FHIRAPIError: Not Found
+    >>> fapi.get_object(no_id, default=None) is None
     True
 
 
@@ -1140,6 +1161,66 @@ A resource outside a bundle is not checked::
     >>> fapi.validate_no_logical_id(incoming("Patient", mrn))
 
 
+is_fhir_bundle
+~~~~~~~~~~~~~~
+
+`fapi.is_fhir_bundle` returns whether the given resource is a Bundle::
+
+    >>> bundle = bundle_with()
+    >>> fapi.is_fhir_bundle(bundle)
+    True
+
+The resources of its entries are not::
+
+    >>> fapi.is_fhir_bundle(bundle.entry[0])
+    False
+    >>> fapi.is_fhir_bundle(incoming("Patient", mrn))
+    False
+
+
+resolve_reference
+~~~~~~~~~~~~~~~~~
+
+`fapi.resolve_reference` resolves a Reference held by a bundle entry. A
+`urn:uuid:<id>` reference resolves to the entry of the same bundle whose
+`fullUrl` is the reference (see `bundle_post_references` for every case)::
+
+    >>> from senaite.fhir.datatype.reference import Reference
+    >>> bundle = bundle_with()
+    >>> entry = bundle.entry[0]
+    >>> full_url = "urn:uuid:9c9e7a3e-3b9e-4a5c-9f3d-2f6b1a0c4d11"
+    >>> resolved = fapi.resolve_reference(
+    ...     entry, Reference({"reference": full_url}), "Patient", "x")
+    >>> resolved.resourceType == "Patient"
+    True
+
+A `urn:uuid:<id>` reference with no matching entry is rejected::
+
+    >>> fapi.resolve_reference(
+    ...     entry, Reference({"reference": "urn:uuid:unknown"}), "Patient",
+    ...     "x")
+    Traceback (most recent call last):
+    ...
+    ReferenceValidationError: No entry with fullUrl 'urn:uuid:unknown' in this
+    Bundle
+
+A `{Resource}/{id}` reference resolves to the existing object with that FHIR
+id::
+
+    >>> existing = Reference({
+    ...     "reference": "Patient/%s" % fapi.get_fhir_id(patient)})
+    >>> fapi.resolve_reference(
+    ...     incoming("Patient", mrn), existing, "Patient", "x") == patient
+    True
+
+But is ambiguous when the bundle has an entry of that resource type too::
+
+    >>> fapi.resolve_reference(entry, existing, "Patient", "x")
+    Traceback (most recent call last):
+    ...
+    AmbiguousReferenceError: Reference 'Patient/...' is ambiguous: ...
+
+
 get_secondary_resources
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1413,15 +1494,25 @@ POST route does::
     >>> api.get_parent(request_sample) == lab
     True
 
-The Specimen of the bundle is linked to the Sample::
+The Specimen of the bundle is linked to the Sample. The id of a bundle entry
+is a placeholder only meaningful within the bundle, so the Specimen is
+identified by the Sample's own UID instead::
 
+    >>> sample_fhir_id = str(fapi.get_uuid(api.get_uid(request_sample)))
     >>> specimen_resource = [r for r in bundle.entry
     ...                      if r.resourceType == "Specimen"][0]
-    >>> fapi.get_stored_fhir_resource(request_sample, "Specimen")["id"] == (
-    ...     specimen_resource["id"])
+    >>> stored = fapi.get_stored_fhir_resource(request_sample, "Specimen")
+    >>> stored["id"] == specimen_resource["id"]
+    False
+    >>> stored["id"] == sample_fhir_id
+    True
+    >>> fapi.get_object_by_fhir_uid(
+    ...     specimen_resource["id"], default=None) is None
     True
 
-Updating the Sample with the same ServiceRequest links it again::
+Updating the Sample with the same ServiceRequest links it again. The entries
+of the bundle resolve to the objects they were resolved to while processing
+it, but only within that same bundle::
 
     >>> service_request = [r for r in bundle.entry
     ...                    if r.resourceType == "ServiceRequest"][0]
@@ -1429,7 +1520,12 @@ Updating the Sample with the same ServiceRequest links it again::
     True
     >>> fapi.get_object(service_request) == request_sample
     True
-    >>> fapi.get_object_by_fhir_uid(specimen_resource["id"]) == request_sample
+    >>> other = fapi.to_fhir_resource(json.loads(raw))
+    >>> other_request = [r for r in other.entry
+    ...                  if r.resourceType == "ServiceRequest"][0]
+    >>> fapi.get_object(other_request, default=None) is None
+    True
+    >>> fapi.find_object_for(other_request) is None
     True
 
 

@@ -17,7 +17,6 @@ from senaite.fhir.config import INSTRUMENT_SERVICE_REQUEST_STATUSES
 from senaite.fhir.converter import to_fhir_datetime
 from senaite.fhir.converter import to_fhir_profile_url
 from senaite.fhir.finder.sampletype import SampleTypeFinder
-from senaite.fhir.interfaces import IBundleResource
 from senaite.fhir.r5 import add_route
 from senaite.fhir.resource.bundleresponse import BundleResponseResource
 from senaite.fhir.resource.operationoutcome import OperationOutcome
@@ -133,10 +132,10 @@ def post(context, request, resource_type=None):
                 # Conditional create: evaluate the ifNoneExist precondition
                 # instead of the generic find-or-create flow below. A match
                 # discards the submitted body entirely (no fapi.update) --
-                # only the FHIR id used by this bundle is linked to it.
+                # only the other entries of this bundle can refer to it.
                 obj = conditions.find_by_if_none_exist(resource, if_none_exist)  # noqa: E501
                 if obj:
-                    fapi.link_fhir_resource(obj, resource)
+                    resource["_bundle"].set_object(resource, obj)
                     status = "200 OK"
                     # warn if the discarded body names another identifier
                     issue = conditions.get_if_none_exist_warning(resource, obj)
@@ -175,8 +174,9 @@ def post(context, request, resource_type=None):
             }
             return OperationOutcome({"issue": [issue]})
 
-        # build the response entry
-        fullUrl = "%s/%s" % (resource.resourceType, resource.id)
+        # build the response entry, with the id assigned by SENAITE
+        fhir_id = fapi.get_fhir_id(obj, resource_type=resource.resourceType)
+        fullUrl = "%s/%s" % (resource.resourceType, fhir_id)
         modified = api.get_modification_date(obj) if obj else dtime.now()
         modified = dtime.to_iso_format(modified)
 
@@ -210,6 +210,13 @@ def post(context, request, resource_type=None):
             if resource.text:
                 obs["text"] = resource.text
             return obs
+
+        # a resource POSTed on its own, outside a bundle, is returned as
+        # SENAITE renders it, with the id SENAITE assigned to it
+        if not resource.get("_bundle"):
+            request.response.setStatus(int(status.split(" ")[0]))
+            return fapi.to_fhir_resource(
+                obj, resource_type=resource.resourceType)
 
     # the resources are processed in dependency order: restore the order of
     # the request, as required by FHIR. Entries without a position go first
@@ -300,7 +307,9 @@ def process_bundle_specimen(sr_resource, ar_obj, ar_status, ar_modified):
 
     entries = []
     for spec_ref in sr_resource.specimen:
-        specimen = bundle.first_entry("id", str(spec_ref.UUID()))
+        # already resolved while converting the ServiceRequest, which only
+        # accepts a Specimen entry of the bundle (see `get_specimen`)
+        specimen = bundle.get_entry_by_full_url(spec_ref.reference)
         if not specimen:
             continue
 
@@ -319,7 +328,7 @@ def process_bundle_specimen(sr_resource, ar_obj, ar_status, ar_modified):
         rendered_specimen = fapi.get_fhir_resource(
             ar_obj, resource_type="Specimen")
         entries.append((specimen, {
-            "fullUrl": "Specimen/{}".format(specimen.id),
+            "fullUrl": "Specimen/{}".format(rendered_specimen.id),
             "resource": dict(rendered_specimen),
             "response": {
                 "status": ar_status,
@@ -937,7 +946,9 @@ def get_device_bundle(_context, request):
 
 
 def get_fhir_resources():
-    """Returns the resources from the request
+    """Returns the resources from the request: the entries of a POSTed
+    Bundle followed by the Bundle itself, or the resource POSTed on its own,
+    without the logical id it carries, as SENAITE assigns it
     """
     resources = []
 
@@ -948,7 +959,7 @@ def get_fhir_resources():
         resource = fapi.to_fhir_resource(record)
 
         # if the resource is a Bundle, extract all contained resources
-        if IBundleResource.providedBy(resource):
+        if fapi.is_fhir_bundle(resource):
             for entry in resource.entry:
                 # convert each entry to a FHIR resource
                 entry_res = fapi.to_fhir_resource(entry)
@@ -956,6 +967,10 @@ def get_fhir_resources():
                     continue
                 # add to the resources list
                 resources.append(entry_res)
+        elif resource:
+            # a resource POSTed on its own, outside a bundle, gets its
+            # logical id from SENAITE: ignore the one it carries, if any
+            resource.pop("id", None)
 
         # append the resource
         resources.append(resource)
