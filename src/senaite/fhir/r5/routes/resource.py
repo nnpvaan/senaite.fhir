@@ -8,20 +8,20 @@ from bika.lims.workflow import doActionFor as do_action_for
 from senaite.core.api import dtime
 from senaite.core.api import workflow as wapi
 from senaite.fhir import api as fapi
+from senaite.fhir import conditions
 from senaite.fhir import logger
 from senaite.fhir.api import find_object_for
 from senaite.fhir.config import DEFAULT_BUNDLE_PAGE_COUNT
+from senaite.fhir.config import INCLUDE_REFERENCE_FIELDS
 from senaite.fhir.config import INSTRUMENT_SERVICE_REQUEST_STATUSES
 from senaite.fhir.converter import to_fhir_datetime
 from senaite.fhir.converter import to_fhir_profile_url
 from senaite.fhir.finder.sampletype import SampleTypeFinder
-from senaite.fhir.interfaces import IBundleResource
 from senaite.fhir.r5 import add_route
 from senaite.fhir.resource.bundleresponse import BundleResponseResource
 from senaite.fhir.resource.operationoutcome import OperationOutcome
 from senaite.fhir.resource.resultsbundle import ResultsBundleResource
-from senaite.fhir.exceptions import ObservationValidationError
-from senaite.fhir.exceptions import ServiceRequestValidationError
+from senaite.fhir.exceptions import ResourceValidationError
 from senaite.fhir.resource.servicerequestrevoked import ServiceRequestRevocationError  # noqa: E501
 from senaite.fhir.resource.servicerequestrevoked import ServiceRequestRevocationResource  # noqa: E501
 from senaite.jsonapi import api as japi
@@ -56,10 +56,11 @@ def get(context, request, resource_type=None, uid=None):
     uuids = list(filter(lambda val: fapi.is_uuid(val), [uid, resource_type]))
     if uuids:
         uid = fapi.get_uuid(uuids[0]).hex
-        # pass the resource type so to_fhir_resource can fall back to a
-        # fhir_<resource_type>_id search when the SENAITE UID lookup misses
+        # pass the resource type so the annotation-stored snapshot of that
+        # type is preferred (e.g. a Specimen, which has no counterpart content
+        # type) before falling back to the IContentToFHIR adapter
         fhir_type = resource_type if not fapi.is_uuid(resource_type) else None
-        resource = fapi.to_fhir_resource(
+        resource = fapi.get_fhir_resource(
             uid, resource_type=fhir_type, default=None
         )
         if resource:
@@ -101,7 +102,18 @@ def post(context, request, resource_type=None):
     # get the FHIR resources from the request
     resources = get_fhir_resources()
 
-    entries = []
+    # reject the entries that carry a logical id, and the conditional creates
+    # of resource types that do not support them, before anything is processed
+    for resource in resources:
+        try:
+            fapi.validate_no_logical_id(resource)
+            conditions.validate_if_none_exist(resource)
+        except ResourceValidationError as e:
+            return get_validation_outcome(request, e)
+
+    # (position of the request entry, response entry) pairs
+    responses = []
+    issues = []
     for resource in resources:
 
         # Skip if creation or update of this resource is not supported
@@ -110,28 +122,38 @@ def post(context, request, resource_type=None):
 
         # create or update the counterpart object
         try:
-            obj = find_object_for(resource)
-            if not obj:
-                obj = fapi.create(resource)
-                status = "201 Created"
-            else:
-                obj = fapi.update(obj, resource)
-                status = "200 OK"
-        except (ServiceRequestValidationError, ObservationValidationError) as e:  # noqa: E501
-            transaction.abort()
-            code = getattr(e, "code", "business-rule")
-            status_code = 400
-            if code == "conflict":
-                status_code = 409
+            # validate before searching the counterpart object, so the rules
+            # apply whatever happens next: creation, update or a match,
+            # including a conditional create that matches an existing object
+            fapi.validate(resource)
 
-            request.response.setStatus(status_code)
-            issue = {
-                "severity": "error",
-                "code": code,
-                "details": {"text": str(e)},
-                "expression": e.expression,
-            }
-            return OperationOutcome({"issue": [issue]})
+            if_none_exist = conditions.get_if_none_exist(resource)
+            if if_none_exist:
+                # Conditional create: evaluate the ifNoneExist precondition
+                # instead of the generic find-or-create flow below. A match
+                # discards the submitted body entirely (no fapi.update) --
+                # only the other entries of this bundle can refer to it.
+                obj = conditions.find_by_if_none_exist(resource, if_none_exist)  # noqa: E501
+                if obj:
+                    resource["_bundle"].set_object(resource, obj)
+                    status = "200 OK"
+                    # warn if the discarded body names another identifier
+                    issue = conditions.get_if_none_exist_warning(resource, obj)
+                    if issue:
+                        issues.append(issue)
+                else:
+                    obj = fapi.create(resource)
+                    status = "201 Created"
+            else:
+                obj = find_object_for(resource)
+                if not obj:
+                    obj = fapi.create(resource)
+                    status = "201 Created"
+                else:
+                    obj = fapi.update(obj, resource)
+                    status = "200 OK"
+        except ResourceValidationError as e:
+            return get_validation_outcome(request, e)
         except Exception:
             # Unexpected failure: roll back the whole bundle (all-or-none),
             # log the details server-side and return a generic error. Never
@@ -152,8 +174,9 @@ def post(context, request, resource_type=None):
             }
             return OperationOutcome({"issue": [issue]})
 
-        # build the response entry
-        fullUrl = "%s/%s" % (resource.resourceType, resource.id)
+        # build the response entry, with the id assigned by SENAITE
+        fhir_id = fapi.get_fhir_id(obj, resource_type=resource.resourceType)
+        fullUrl = "%s/%s" % (resource.resourceType, fhir_id)
         modified = api.get_modification_date(obj) if obj else dtime.now()
         modified = dtime.to_iso_format(modified)
 
@@ -165,23 +188,40 @@ def post(context, request, resource_type=None):
                 "lastModified": modified,
             }
         }
-        entries.append(entry)
+        responses.append((get_request_index(resource), entry))
 
         # If the resource is a ServiceRequest, process any Specimen resources
         if resource.resourceType == "ServiceRequest" and obj:
             specimen_entries = process_bundle_specimen(
                 resource, obj, status, modified
             )
-            entries.extend(specimen_entries)
+            for specimen, specimen_entry in specimen_entries:
+                responses.append((get_request_index(specimen), specimen_entry))
 
         # An Observation carries a result for an existing Analysis; once
         # applied (see ResourceToAnalysisResult), submit it
         if resource.resourceType == "Observation" and obj:
             do_action_for(obj, "submit")
             obs = fapi.to_fhir_resource(obj, default=None)
+            # Reference ranges are SENAITE-owned metadata. They are returned
+            # to result consumers in the DiagnosticReport workflow, never in
+            # the instrument/middleware result-submission exchange
+            obs.pop("referenceRange", None)
             if resource.text:
                 obs["text"] = resource.text
             return obs
+
+        # a resource POSTed on its own, outside a bundle, is returned as
+        # SENAITE renders it, with the id SENAITE assigned to it
+        if not resource.get("_bundle"):
+            request.response.setStatus(int(status.split(" ")[0]))
+            return fapi.to_fhir_resource(
+                obj, resource_type=resource.resourceType)
+
+    # the resources are processed in dependency order: restore the order of
+    # the request, as required by FHIR. Entries without a position go first
+    responses.sort(key=lambda response: (response[0] is not None, response[0]))
+    entries = [response_entry for _, response_entry in responses]
 
     # create the BundleResponse
     resp = {
@@ -193,7 +233,56 @@ def post(context, request, resource_type=None):
         "type": "transaction-response",
         "entry": entries,
     }
+    if issues:
+        resp["issues"] = {
+            "resourceType": "OperationOutcome",
+            "issue": issues,
+        }
     return BundleResponseResource(resp)
+
+
+def get_request_index(resource):
+    """Returns the position of the entry of the given resource in the request
+    bundle, or None if the resource is not part of a bundle
+
+    :param resource: the FHIR resource of a bundle entry
+    """
+    bundle = resource.get("_bundle")
+    if not bundle:
+        return None
+    return bundle.get_entry_index(resource)
+
+
+def get_validation_outcome(request, error):
+    """Rolls back the transaction and returns the OperationOutcome for the
+    given ResourceValidationError, with the HTTP status of the error, or the
+    one that matches its issue code otherwise
+
+    :param request: the current request
+    :param error: the ResourceValidationError raised
+    """
+    transaction.abort()
+    code = getattr(error, "code", "business-rule")
+    status_code = 400
+    if code == "conflict":
+        status_code = 409
+    elif code == "multiple-matches":
+        status_code = 412
+    status_code = getattr(error, "status", None) or status_code
+
+    details = {"text": str(error)}
+    coding = getattr(error, "coding", None)
+    if coding:
+        details["coding"] = coding
+
+    request.response.setStatus(status_code)
+    issue = {
+        "severity": "error",
+        "code": code,
+        "details": details,
+        "expression": error.expression,
+    }
+    return OperationOutcome({"issue": [issue]})
 
 
 def process_bundle_specimen(sr_resource, ar_obj, ar_status, ar_modified):
@@ -209,7 +298,8 @@ def process_bundle_specimen(sr_resource, ar_obj, ar_status, ar_modified):
     :param ar_obj: the AnalysisRequest content object
     :param ar_status: HTTP status string used for the AR entry
     :param ar_modified: ISO-formatted last-modified timestamp of the AR
-    :returns: list of bundle-response entry dicts, one per specimen
+    :returns: list of ``(specimen, bundle-response entry)`` tuples, one per
+              specimen
     """
     bundle = sr_resource.get("_bundle")
     if not bundle or not sr_resource.specimen:
@@ -217,26 +307,34 @@ def process_bundle_specimen(sr_resource, ar_obj, ar_status, ar_modified):
 
     entries = []
     for spec_ref in sr_resource.specimen:
-        specimen = bundle.first_entry("id", str(spec_ref.UUID()))
+        # already resolved while converting the ServiceRequest, which only
+        # accepts a Specimen entry of the bundle (see `get_specimen`)
+        specimen = bundle.get_entry_by_full_url(spec_ref.reference)
         if not specimen:
             continue
 
         # Persist the Specimen dict in the AR's annotation storage and index
         # its UID in the FHIR catalog so search_by_fhir_uid can find the AR.
-        fapi.store_fhir_resource(ar_obj, specimen)
+        fapi.link_fhir_resource(ar_obj, specimen, secondary=True)
 
         sample_type = SampleTypeFinder(specimen).find()
         if sample_type and ar_obj.getSampleType() != sample_type:
             ar_obj.setSampleType(sample_type)
             ar_obj.reindexObject()
 
-        entries.append({
-            "fullUrl": "Specimen/{}".format(specimen.id),
+        # The IG requires the Specimen entry, and only it, to carry the full
+        # server-populated resource: that is how the consumer learns the
+        # internal Sample ID. Fail rather than return an entry without it
+        rendered_specimen = fapi.get_fhir_resource(
+            ar_obj, resource_type="Specimen")
+        entries.append((specimen, {
+            "fullUrl": "Specimen/{}".format(rendered_specimen.id),
+            "resource": dict(rendered_specimen),
             "response": {
                 "status": ar_status,
                 "lastModified": ar_modified,
             },
-        })
+        }))
 
     return entries
 
@@ -359,7 +457,7 @@ def get_specimen_bundle(context, request):
         ar = api.get_object(brain, default=None)
         if not ar:
             continue
-        specimen = fapi.to_fhir_resource(
+        specimen = fapi.get_fhir_resource(
             ar, resource_type="Specimen", default=None
         )
         if not specimen:
@@ -388,7 +486,8 @@ def get_diagnostic_report_bundle(_context, request):
     Builds a SenaiteResultsBundle (searchset) containing:
       - DiagnosticReport entries with search.mode = "match"
       - Observation entries with search.mode = "include" when
-        _include=Observation:result is requested
+        _include=Observation:result is requested, appended after the
+        matches
     """
     params = request.form
 
@@ -410,7 +509,9 @@ def get_diagnostic_report_bundle(_context, request):
         }
         return OperationOutcome({"issue": [issue]})
 
-    is_include_observations = "Observation:result" in params.get("_include", "")  # noqa: E501
+    include_specs = parse_include_params(params, "DiagnosticReport")
+    if isinstance(include_specs, OperationOutcome):
+        return include_specs
 
     query = {"portal_type": "AnalysisRequest"}
     if since:
@@ -419,7 +520,6 @@ def get_diagnostic_report_bundle(_context, request):
 
     entries = []
     total_match = 0
-    seen_obs_uids = set()
 
     for brain in brains:
         sample = api.get_object(brain, default=None)
@@ -446,26 +546,13 @@ def get_diagnostic_report_bundle(_context, request):
             "search": {"mode": "match"},
         })
 
-        if not is_include_observations:
-            continue
-
-        for analysis in sample.getAnalyses(full_objects=True):
-            if not fapi.is_reportable(analysis):
-                continue
-            obs_uid = fapi.get_uid(analysis)
-            if obs_uid in seen_obs_uids:
-                continue
-            seen_obs_uids.add(obs_uid)
-
-            obs = fapi.to_fhir_resource(analysis, default=None)
-            if not obs:
-                continue
-
-            entries.append({
-                "fullUrl": "Observation/{}".format(obs.id),
-                "resource": dict(obs),
-                "search": {"mode": "include"},
-            })
+    if include_specs:
+        # Resolve references only from the resources already matched
+        match_resources = [entry["resource"] for entry in entries]
+        entries.extend(
+            resolve_included_resources(
+                match_resources, include_specs, "DiagnosticReport")
+        )
 
     now = dtime.to_localized_time(dtime.now(), long_format=True)
     bundle_data = {
@@ -487,12 +574,15 @@ def get_diagnostic_report_bundle(_context, request):
 
 def get_service_request_bundle(_context, request):
     """Handle GET /ServiceRequest with _lastUpdated, intent, status,
-    optional _sort, _count and _offset (polling endpoint).
+    optional _sort, _count, _offset and _include (polling endpoint).
 
     Builds a SenaiteResultsBundle (searchset) containing the
     instrument-scoped SenaiteInstrumentServiceRequest entries (intent
     "filler-order") derived from Analyses, i.e. the ones created by
     ``AnalysisToInstrumentServiceRequest``.
+
+    ``_include=Patient:subject`` and ``_include=Specimen:specimen`` include
+    each page's referenced Patients and Specimens, respectively.
     """
     params = request.form
 
@@ -547,6 +637,10 @@ def get_service_request_bundle(_context, request):
         return pagination
     count, offset = pagination
 
+    include_specs = parse_include_params(params, "ServiceRequest")
+    if isinstance(include_specs, OperationOutcome):
+        return include_specs
+
     # review_states of Analysis objects that map to the "active" FHIR status
     active_statuses = [
         review_state
@@ -589,6 +683,14 @@ def get_service_request_bundle(_context, request):
         "resource": dict(service_request),
         "search": {"mode": "match"},
     } for _, service_request in page]
+
+    if include_specs:
+        # Resolve references only from the resources already on this page
+        page_resources = [entry["resource"] for entry in entries]
+        entries.extend(
+            resolve_included_resources(
+                page_resources, include_specs, "ServiceRequest")
+        )
 
     now = to_fhir_datetime(dtime.now())
     bundle_data = {
@@ -688,6 +790,108 @@ def parse_pagination_params(params):
     return count, offset
 
 
+def get_include_reference_fields(resource_type):
+    """Returns the ``_include`` specs supported by the endpoint that matches
+    on the given resource type, mapped to the reference field each one
+    resolves.
+
+    :param resource_type: FHIR resource type the endpoint matches on
+    :returns: dict of {`_include` spec: reference field}
+    """
+    fields = dict(INCLUDE_REFERENCE_FIELDS).get(resource_type) or {}
+    # return a copy, so the constant cannot be modified by the caller
+    return dict(fields)
+
+
+def parse_include_params(params, resource_type):
+    """Parse and validate the ``_include`` query parameter.
+
+    Accepts a single value, a comma-separated list of values, or multiple
+    ``_include`` query parameters. Each value must be one of the specs the
+    endpoint supports; any other value results in a 400 OperationOutcome.
+
+    :param params: request.form-like mapping
+    :param resource_type: FHIR resource type the endpoint matches on
+    :returns: list of requested include specs (str), or an OperationOutcome
+    """
+    supported = get_include_reference_fields(resource_type)
+    raw = params.get("_include", [])
+    values = raw if isinstance(raw, (list, tuple)) else [raw]
+    specs = [spec for value in values for spec in value.split(",") if spec]
+
+    unsupported = [spec for spec in specs if spec not in supported]
+    if unsupported:
+        request = req.get_request()
+        request.response.setStatus(400)
+        issue = {
+            "severity": "error",
+            "code": "not-supported",
+            "details": {
+                "text": "Unsupported _include value(s): %s" % ", ".join(unsupported),  # noqa: E501
+            },
+            "diagnostics": "Supported _include values for this endpoint: %s" % ", ".join(sorted(supported)),  # noqa: E501
+            "expression": ["_include"],
+        }
+        return OperationOutcome({"issue": [issue]})
+
+    return specs
+
+
+def resolve_included_resources(resources, include_specs, resource_type):
+    """Return include-mode Bundle entries referenced by ``resources``.
+
+    :param resources: FHIR resources to scan
+    :param include_specs: `_include` specs to resolve
+    :param resource_type: FHIR resource type the endpoint matches on
+    :returns: Bundle entries with ``search.mode = "include"``
+    """
+    entries = []
+    included_refs = set()
+    reference_fields = get_include_reference_fields(resource_type)
+
+    for spec in include_specs:
+        field = reference_fields.get(spec)
+        if not field:
+            continue
+        target_type = spec.split(":", 1)[0]
+
+        for resource in resources:
+            value = resource.get(field)
+            candidates = value if isinstance(value, list) else [value]
+
+            for candidate in candidates:
+                reference = (candidate or {}).get("reference")
+                if not reference or "/" not in reference:
+                    continue
+
+                ref_type, ref_uid = reference.split("/", 1)
+                if ref_type != target_type or not fapi.is_uuid(ref_uid):
+                    continue
+
+                # normalize to hex so the SENAITE-UID fast path in
+                # to_fhir_resource/get_object is used, rather than relying
+                # on the referenced object being indexed in the FHIR catalog
+                ref_uid = fapi.get_uuid(ref_uid).hex
+                if (target_type, ref_uid) in included_refs:
+                    continue
+                included_refs.add((target_type, ref_uid))
+
+                included = fapi.to_fhir_resource(
+                    ref_uid, resource_type=target_type, default=None
+                )
+
+                if not included:
+                    continue
+
+                entries.append({
+                    "fullUrl": "{}/{}".format(target_type, included.id),
+                    "resource": dict(included),
+                    "search": {"mode": "include"},
+                })
+
+    return entries
+
+
 def strip_presented_form_data(dr_dict):
     """Remove the base64 PDF payload from presentedForm
     """
@@ -742,7 +946,9 @@ def get_device_bundle(_context, request):
 
 
 def get_fhir_resources():
-    """Returns the resources from the request
+    """Returns the resources from the request: the entries of a POSTed
+    Bundle followed by the Bundle itself, or the resource POSTed on its own,
+    without the logical id it carries, as SENAITE assigns it
     """
     resources = []
 
@@ -753,17 +959,18 @@ def get_fhir_resources():
         resource = fapi.to_fhir_resource(record)
 
         # if the resource is a Bundle, extract all contained resources
-        if IBundleResource.providedBy(resource):
+        if fapi.is_fhir_bundle(resource):
             for entry in resource.entry:
                 # convert each entry to a FHIR resource
                 entry_res = fapi.to_fhir_resource(entry)
                 if not entry_res:
                     continue
-                # assign the bundle so we can resolve references
-                # TODO this '_bundle' dance is a bit ugly
-                entry_res["_bundle"] = resource
                 # add to the resources list
                 resources.append(entry_res)
+        elif resource:
+            # a resource POSTed on its own, outside a bundle, gets its
+            # logical id from SENAITE: ignore the one it carries, if any
+            resource.pop("id", None)
 
         # append the resource
         resources.append(resource)

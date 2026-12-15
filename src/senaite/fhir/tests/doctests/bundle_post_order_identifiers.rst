@@ -1,29 +1,36 @@
-FHIR Bundle POST (identifier validation)
-----------------------------------------
+FHIR Bundle POST (ServiceRequest/Specimen identifier validation)
+----------------------------------------------------------------
 
-Tests the identifier validation layer in
-`ResourceToAnalysisRequest.validate_identifiers()`:
+Tests the identifiers pattern for the `ServiceRequest` and its `Specimen`
+(`ResourceToAnalysisRequest.validate_identifiers()`). Each resource is
+validated before its counterpart is searched or created, and a violation rolls
+back the whole bundle:
 
 1. **Rejection of usual identifier in ServiceRequest**: when a `ServiceRequest`
-   carries an identifier with `use="usual"`, the conversion raises with
-   `"Cannot specify usual identifier externally in incoming ServiceRequest"`.
+   carries an identifier with `use="usual"`, the bundle is rejected with
+   `"Cannot specify any identifier in ServiceRequest"`.
 
 2. **Rejection of usual identifier in Specimen**: when a `Specimen`
-   carries an identifier with `use="usual"`, the conversion raises with
+   carries an identifier with `use="usual"`, the bundle is rejected with
    `"Cannot specify usual identifier externally in incoming Specimen"`.
 
 3. **Rejection of external identifier in ServiceRequest**: when a
    `ServiceRequest` carries an identifier with `use="secondary"` and
-   `system="client-sample-id"`, the conversion raises with
-   `"Cannot specify external identifier in ServiceRequest"`.
+   `system="client-sample-id"`, the bundle is rejected with
+   `"Cannot specify any identifier in ServiceRequest"`.
 
 4. **Allow external identifier in Specimen**: when a `Specimen` carries an
    identifier with `use="secondary"` and `system="client-sample-id"`, the
-   conversion succeeds and the identifier is used as the `ClientSampleID`.
+   bundle is accepted and the identifier is used as the `ClientSampleID`.
+
+5. **Rejection of any identifier in ServiceRequest, regardless of `use`**:
+   `ServiceRequest` must not carry an identifier at all, so one with a `use`
+   other than `usual`/`secondary` (e.g. `official`), or no `use` at all, is
+   rejected too.
 
 Running this test from the buildout directory:
 
-    bin/test test_doctests -t bundle_post_08
+    bin/test test_doctests -t bundle_post_order_identifiers
 
 
 Test Setup
@@ -85,7 +92,7 @@ Rejection: ServiceRequest with a usual identifier
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 When a `ServiceRequest` carries an identifier with `use="usual"`, the
-conversion must reject it as internal IDs cannot be specified externally:
+conversion must reject it, as a ServiceRequest cannot carry any identifier:
 
     >>> sr_entry = [e for e in bundle["entry"]
     ...             if e["resource"]["resourceType"] == "ServiceRequest"][0]
@@ -105,7 +112,7 @@ conversion must reject it as internal IDs cannot be specified externally:
     u'OperationOutcome'
     >>> issue = outcome["issue"][0]
     >>> text = issue["details"]["text"]
-    >>> "Cannot specify usual identifier externally" in text
+    >>> "Cannot specify any identifier in ServiceRequest" in text
     True
 
 No AnalysisRequest is created:
@@ -175,7 +182,41 @@ should not carry external identifiers (only Specimen should):
     >>> outcome = json.loads(browser.contents)
     >>> issue = outcome["issue"][0]
     >>> text = issue["details"]["text"]
-    >>> "Cannot specify external identifier in ServiceRequest" in text
+    >>> "Cannot specify any identifier in ServiceRequest" in text
+    True
+
+No AnalysisRequest is created:
+
+    >>> portal._p_jar.sync()
+    >>> len(client.objectValues("AnalysisRequest"))
+    0
+
+
+Rejection: ServiceRequest with an identifier under any other `use`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A `ServiceRequest` must not carry an identifier at all, so one with
+`use="official"` (neither `usual` nor `secondary`) is rejected with the same
+message:
+
+    >>> raw = resource_string("senaite.fhir.tests", "data/Bundle.01.json")
+    >>> bundle = json.loads(raw)
+    >>> sr_entry = [e for e in bundle["entry"]
+    ...             if e["resource"]["resourceType"] == "ServiceRequest"][0]
+    >>> sr_entry["resource"]["identifier"] = [
+    ...     {
+    ...         "use": "official",
+    ...         "value": "SOME-OTHER-ID"
+    ...     }
+    ... ]
+    >>> browser.post("{}/Bundle".format(fhir_url), json.dumps(bundle),
+    ...              content_type="application/json")
+    >>> browser.headers["Status"]
+    '400 Bad Request'
+    >>> outcome = json.loads(browser.contents)
+    >>> issue = outcome["issue"][0]
+    >>> text = issue["details"]["text"]
+    >>> "Cannot specify any identifier in ServiceRequest" in text
     True
 
 No AnalysisRequest is created:
@@ -222,6 +263,66 @@ No AnalysisRequest is created:
     0
 
 
+Rejection: Specimen with an external identifier carrying no system
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+    >>> raw = resource_string("senaite.fhir.tests", "data/Bundle.01.json")
+    >>> bundle = json.loads(raw)
+    >>> specimen_entry = [e for e in bundle["entry"]
+    ...                   if e["resource"]["resourceType"] == "Specimen"][0]
+    >>> specimen_entry["resource"]["identifier"] = [
+    ...     {
+    ...         "use": "secondary",
+    ...         "value": "EXT-NO-SYSTEM"
+    ...     }
+    ... ]
+    >>> browser.post("{}/Bundle".format(fhir_url), json.dumps(bundle),
+    ...              content_type="application/json")
+    >>> browser.headers["Status"]
+    '400 Bad Request'
+    >>> text = json.loads(browser.contents)["issue"][0]["details"]["text"]
+    >>> "Missing identifier system in Specimen" in text
+    True
+
+No AnalysisRequest is created:
+
+    >>> portal._p_jar.sync()
+    >>> len(client.objectValues("AnalysisRequest"))
+    0
+
+
+Rejection: Specimen with an internal identifier under another use
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The `Specimen` can only carry an external identifier, so its internal one is
+rejected under any `use`, not only `usual`:
+
+    >>> raw = resource_string("senaite.fhir.tests", "data/Bundle.01.json")
+    >>> bundle = json.loads(raw)
+    >>> specimen_entry = [e for e in bundle["entry"]
+    ...                   if e["resource"]["resourceType"] == "Specimen"][0]
+    >>> specimen_entry["resource"]["identifier"] = [
+    ...     {
+    ...         "use": "official",
+    ...         "system": "https://fhir.senaite.org/NamingSystem/sample-id",
+    ...         "value": "SER-0099"
+    ...     }
+    ... ]
+    >>> browser.post("{}/Bundle".format(fhir_url), json.dumps(bundle),
+    ...              content_type="application/json")
+    >>> browser.headers["Status"]
+    '400 Bad Request'
+    >>> text = json.loads(browser.contents)["issue"][0]["details"]["text"]
+    >>> "Unsupported identifier use in Specimen: official" in text
+    True
+
+No AnalysisRequest is created:
+
+    >>> portal._p_jar.sync()
+    >>> len(client.objectValues("AnalysisRequest"))
+    0
+
+
 Success: Specimen with an external identifier
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -259,6 +360,29 @@ The AnalysisRequest is created with the correct ClientSampleID:
     >>> sample.getClientSampleID()
     'EXT-CARDIAC-003'
 
+The transaction-response records the newly created Specimen by its FHIR id.
+When read, it carries SENAITE's newly assigned sample ID as the `usual`
+identifier, ahead of the external client-sample ID. The consumer cannot supply
+the former, so it is resolved from the live sample rather than from the stored
+snapshot (see `get_server_owned_elements`):
+
+    >>> response_specimen = [entry for entry in response["entry"]
+    ...                      if entry["fullUrl"].startswith("Specimen/")][0]
+    >>> specimen_id = response_specimen["fullUrl"].rsplit("/", 1)[1]
+    >>> browser.open("{}/Specimen/{}".format(fhir_url, specimen_id))
+    >>> stored_specimen = json.loads(browser.contents)
+    >>> stored_specimen["identifier"][0]["value"] == sample.getId()
+    True
+    >>> stored_specimen["identifier"][0]["use"]
+    u'usual'
+    >>> stored_specimen["identifier"][0]["system"] == (
+    ...     "https://fhir.senaite.org/NamingSystem/sample-id")
+    True
+    >>> stored_specimen["identifier"][1]["value"]
+    u'EXT-CARDIAC-003'
+    >>> stored_specimen["identifier"][1]["use"]
+    u'secondary'
+
 
 Success: no identifiers
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -282,12 +406,12 @@ When a `Bundle` carries no identifiers on either `ServiceRequest` or
     >>> response["type"]
     u'transaction-response'
 
-The AnalysisRequest is created without a ClientSampleID:
+The ids of the entries are not used to find existing objects, so a new
+AnalysisRequest is created, without a ClientSampleID:
 
     >>> portal._p_jar.sync()
     >>> samples = client.objectValues("AnalysisRequest")
     >>> len(samples)
-    1
+    2
     >>> new_sample = [s for s in samples if not s.getClientSampleID()][0]
     >>> new_sample.getClientSampleID()
-

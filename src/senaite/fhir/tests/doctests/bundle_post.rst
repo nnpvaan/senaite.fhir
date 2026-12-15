@@ -1,19 +1,19 @@
 FHIR Bundle POST (lab request)
 ------------------------------
 
-Exercise the POST endpoint of the FHIR API route ``/senaite/@@FHIR/r5``
-with a ``SenaiteRequestBundle`` (a transaction ``Bundle``). Posting the
+Exercise the POST endpoint of the FHIR API route `/senaite/@@FHIR/r5`
+with a `SenaiteRequestBundle` (a transaction `Bundle`). Posting the
 bundle registers a new lab request: the underlying SENAITE objects are
 derived from the FHIR resources it carries.
 
 The example bundle is the one published in the implementation guide:
 https://fhir.senaite.org/Bundle-cafa2ba8-7aad-5d5e-b2c4-752f61f6ec8f.json
 
-It carries a ``Patient``, an ``Organization`` (the submitting Client), a
-``Practitioner`` (the requester), a ``Specimen`` and a ``ServiceRequest``.
-The ``Client`` must already exist in SENAITE; everything else (Patient,
-Practitioner -> Contact and the ServiceRequest -> AnalysisRequest) is
-created automatically.
+It carries a `Patient`, an `Organization` (the submitting Client), a
+`Practitioner` (the requester), a `Specimen` and a `ServiceRequest`.
+Each of them is matched to its counterpart object in SENAITE if it already
+exists, or created otherwise (Organization -> Client, Patient, Practitioner ->
+Contact, ServiceRequest -> AnalysisRequest).
 
 See https://fhir.senaite.org/StructureDefinition-SenaiteRequestBundle.html
 and https://fhir.senaite.org/lab-request-and-results.html
@@ -60,23 +60,23 @@ Load the example bundle from the test data:
 Setup objects
 ~~~~~~~~~~~~~
 
-Only the ``Client`` must pre-exist. The bundle's ``Organization`` is resolved
-to it by the ``ClientFinder`` (an ``IContentFinder`` adapter): it matches on
-the Organization's external identifier (the Client's ``ClientID``) and falls
-back to the title, so the Organization is *updated* rather than created anew:
+Here the `Client` already exists. The bundle's `Organization` is resolved
+to it by the `ClientFinder` (an `IContentFinder` adapter): it matches on
+the Organization's external identifier (the Client's `ClientID`), so the
+Organization is *updated* rather than created anew:
 
     >>> client = api.create(portal.clients, "Client",
     ...                     Name="Royal Melbourne Hospital",
     ...                     ClientID="ORG-RMH-MEL")
 
-The ``SampleType`` is matched by the specimen's SNOMED display
-(``Serum specimen``), so it must exist too:
+The `SampleType` is matched by the specimen's SNOMED display
+(`Serum specimen`), so it must exist too:
 
     >>> sampletype = api.create(setup.sampletypes, "SampleType",
     ...                         title="Serum specimen", Prefix="SER")
 
 The analysis services are matched by the LOINC codes carried in the
-ServiceRequest ``orderDetail`` (here through their ``ProtocolID``):
+ServiceRequest `orderDetail` (here through their `ProtocolID`):
 
     >>> labcontact = api.create(portal.bika_setup.bika_labcontacts,
     ...                         "LabContact", Firstname="Lab", Lastname="Boss")
@@ -102,19 +102,33 @@ Post the bundle
     ...              content_type="application/json")
     >>> response = json.loads(browser.contents)
 
-The response is a ``transaction-response`` Bundle:
+The response is a `transaction-response` Bundle:
 
     >>> response["resourceType"]
     u'Bundle'
     >>> response["type"]
     u'transaction-response'
 
-It carries one entry per processed resource, including the ``Specimen``
+It carries one entry per processed resource, including the `Specimen`
 (stored as annotation on the AnalysisRequest):
 
     >>> entries = response["entry"]
     >>> sorted([e["fullUrl"].split("/")[0] for e in entries])
     [u'Organization', u'Patient', u'Practitioner', u'ServiceRequest', u'Specimen']
+
+The response entries are in the same order as their request entries, even
+though the server internally processes them in dependency order:
+
+    >>> request_types = [e["resource"]["resourceType"] for e in bundle["entry"]]
+    >>> response_types = [e["fullUrl"].split("/")[0] for e in entries]
+    >>> response_types == request_types
+    True
+
+The position of the request entries is not stored in the resources, so it
+never leaks into what SENAITE returns, e.g. the Specimen of the response:
+
+    >>> [e for e in entries if "entry_index" in e.get("resource", {})]
+    []
 
 The pre-existing Client (Organization) is updated, the rest are created:
 
@@ -196,8 +210,8 @@ The Patient telecom is mapped onto the patient record:
     '+61 3 9000 1234'
 
 The patient demographics from the bundle are also copied onto the Sample.
-The public accessors (``getMedicalRecordNumberValue`` etc.) are guarded by
-senaite.patient's ``@check_installed``, which requires the senaite.patient
+The public accessors (`getMedicalRecordNumberValue` etc.) are guarded by
+senaite.patient's `@check_installed`, which requires the senaite.patient
 browser layer on the *current* request -- not present in this test thread
 after the POST -- so we read the stored field values directly:
 
@@ -211,13 +225,134 @@ after the POST -- so we read the stored field values directly:
     'm'
 
 
-Re-post the same Bundle (idempotent update)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+External ID of the Contact
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Posting the same Bundle again resolves every resource to its existing
-counterpart and updates it in place, instead of creating duplicates. We
-tweak the ServiceRequest priority (``routine`` -> ``stat``) to observe that
-the change is propagated to the Sample. The Sample is currently routine::
+The identifier assigned to the `Practitioner` by the API consumer's own
+system (`use=secondary`) is kept in the `fhir_external_id` field of the
+Contact, added by the `IExtendedContactBehavior` behavior:
+
+    >>> from senaite.fhir.behaviors.contact import IExtendedContactBehavior
+    >>> practitioner = [e["resource"] for e in bundle["entry"]
+    ...                 if e["resource"]["resourceType"] == "Practitioner"][0]
+    >>> external_id = practitioner["identifier"][0]
+    >>> external_id["use"]
+    u'secondary'
+    >>> external_id["value"]
+    u'PRACT-DR-SULLIVAN'
+
+    >>> contact.getFHIRExternalID()
+    'PRACT-DR-SULLIVAN'
+    >>> IExtendedContactBehavior(contact).fhir_external_id
+    'PRACT-DR-SULLIVAN'
+
+It is indexed in the contacts catalog, so the Contact can be searched by it:
+
+    >>> from senaite.core.catalog import CONTACT_CATALOG
+    >>> query = {"fhir_external_id": "PRACT-DR-SULLIVAN"}
+    >>> brains = api.search(query, CONTACT_CATALOG)
+    >>> [api.get_object(brain) for brain in brains] == [contact]
+    True
+
+
+Requester lookup
+~~~~~~~~~~~~~~~~
+
+The Contact of the Sample is the `requester` of the `ServiceRequest`. When
+that reference cannot be resolved by the FHIR id of the `Practitioner`, the
+Contact is searched within the Client, first by the external ID of the
+`Practitioner` and then by its full name.
+
+To exercise it, build a copy of the bundle where the `Practitioner` has a
+FHIR id not known by SENAITE, along with the given external ID and, optionally,
+a different family name:
+
+    >>> import copy
+    >>> from senaite.fhir.converter.analysisrequest import (
+    ...     ResourceToAnalysisRequest)
+    >>> unknown_id = "0f0f0f0f-1111-4222-8333-444455556666"
+
+    >>> def get_requester(external_id, family=None):
+    ...     data = copy.deepcopy(bundle)
+    ...     for entry in data["entry"]:
+    ...         resource = entry["resource"]
+    ...         if resource["resourceType"] == "Practitioner":
+    ...             entry["fullUrl"] = "urn:uuid:{}".format(unknown_id)
+    ...             resource["identifier"] = [{
+    ...                 "use": "secondary",
+    ...                 "system": fapi.to_naming_system_url(
+    ...                     "practitioner-external-id"),
+    ...                 "value": external_id,
+    ...             }]
+    ...             if family:
+    ...                 for name in resource.get("name") or []:
+    ...                     name["family"] = family
+    ...         if resource["resourceType"] == "ServiceRequest":
+    ...             reference = "urn:uuid:{}".format(unknown_id)
+    ...             resource["requester"]["reference"] = reference
+    ...     data = fapi.to_fhir_resource(data)
+    ...     service_request = data.first_entry("resourceType", "ServiceRequest")
+    ...     converter = ResourceToAnalysisRequest(service_request)
+    ...     return converter.get_requester()
+
+The FHIR id is not known by SENAITE:
+
+    >>> fapi.get_object(unknown_id, default=None) is None
+    True
+
+The Contact is found by its external ID, even if the name differs:
+
+    >>> get_requester("PRACT-DR-SULLIVAN", family="Nobody") == contact
+    True
+
+When no Contact has that external ID, the Contact is found by its full name:
+
+    >>> get_requester("PRACT-UNKNOWN") == contact
+    True
+
+When neither the external ID nor the full name match, no Contact is found:
+
+    >>> get_requester("PRACT-UNKNOWN", family="Nobody")
+    Traceback (most recent call last):
+    ...
+    ValueError: ... No Contact for ...
+
+The external ID of the Contacts from other Clients is not considered. Move
+the external ID to a Contact of another Client:
+
+    >>> other_client = api.create(portal.clients, "Client",
+    ...                           Name="Other Lab", ClientID="OTHER")
+    >>> other_contact = api.create(other_client, "Contact",
+    ...                            Firstname="Other", Surname="Contact")
+    >>> IExtendedContactBehavior(contact).fhir_external_id = None
+    >>> contact.reindexObject()
+    >>> IExtendedContactBehavior(other_contact).fhir_external_id = (
+    ...     u"PRACT-OTHER")
+    >>> other_contact.reindexObject()
+
+    >>> get_requester("PRACT-OTHER", family="Nobody")
+    Traceback (most recent call last):
+    ...
+    ValueError: ... No Contact for ...
+
+Restore the external ID of the Contact:
+
+    >>> IExtendedContactBehavior(contact).fhir_external_id = (
+    ...     u"PRACT-DR-SULLIVAN")
+    >>> contact.reindexObject()
+    >>> transaction.commit()
+
+
+Re-post the same Bundle
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The ids of the entries of a Bundle are placeholders only meaningful within
+the Bundle, so they are not used to find existing objects. Posting the same
+Bundle again resolves the Organization, Practitioner and Patient to their
+existing counterparts by their external identifiers, but the ServiceRequest
+creates a new Sample. We tweak the ServiceRequest priority (`routine` ->
+`stat`) to observe that the existing Sample is not updated. The Sample is
+currently routine::
 
     >>> sample.getPriority()
     '5'
@@ -231,33 +366,170 @@ Bump the priority on the same ServiceRequest and re-post the Bundle::
     ...              content_type="application/json")
     >>> response = json.loads(browser.contents)
 
-The same five resources are reported, now consistently as updated::
+The same five resources are reported. The ServiceRequest and its Specimen
+as created, the rest as updated::
 
     >>> entries = response["entry"]
-    >>> sorted([e["fullUrl"].split("/")[0] for e in entries])
-    [u'Organization', u'Patient', u'Practitioner', u'ServiceRequest', u'Specimen']
+    >>> status = dict((e["fullUrl"].split("/")[0], e["response"]["status"])
+    ...               for e in entries)
+    >>> sorted(status.items())
+    [(u'Organization', u'200 OK'), (u'Patient', u'200 OK'), (u'Practitioner', u'200 OK'), (u'ServiceRequest', u'201 Created'), (u'Specimen', u'201 Created')]
 
-    >>> sorted(set(e["response"]["status"] for e in entries))
-    [u'200 OK']
-
-No duplicates are created -- it is still the same Sample, now ``stat``::
+A new `stat` Sample is created, and the existing one is still routine::
 
     >>> portal._p_jar.sync()
     >>> samples = client.objectValues("AnalysisRequest")
     >>> len(samples)
-    1
-    >>> fapi.get_uid(samples[0]) == fapi.get_uid(sample)
-    True
-    >>> samples[0].getPriority()
+    2
+    >>> new_sample = [s for s in samples if s != sample][0]
+    >>> new_sample.getPriority()
     '1'
+    >>> sample.getPriority()
+    '5'
+
+The response identifies the new Sample by the id assigned by SENAITE, not by
+the placeholder of the entry:
+
+    >>> sr_url = [e["fullUrl"] for e in entries
+    ...           if e["fullUrl"].startswith("ServiceRequest/")][0]
+    >>> sr_url == "ServiceRequest/{}".format(fapi.get_fhir_id(new_sample))
+    True
+
+
+Practitioner matched by its external ID
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A repeat order may carry the same practitioner under a FHIR id that is not
+known by SENAITE. The `Practitioner` is then matched by its external ID to
+the existing Contact of the Client, instead of creating a duplicate.
+
+Only the Contacts of the Client are considered. Give a Contact of another
+Client the same external ID:
+
+    >>> another_client = api.create(portal.clients, "Client",
+    ...                             Name="Another Lab", ClientID="ANOTHER")
+    >>> another_contact = api.create(another_client, "Contact",
+    ...                              Firstname="Another", Surname="Contact")
+    >>> another_contact.setFHIRExternalID("PRACT-DR-SULLIVAN")
+    >>> another_contact.reindexObject()
+    >>> transaction.commit()
+
+Post the bundle with a `Practitioner` that has a FHIR id not known by SENAITE:
+
+    >>> repeat = json.loads(raw)
+    >>> practitioner_id = "0f0f0f0f-1111-4222-8333-444455556666"
+    >>> fapi.get_object(practitioner_id, default=None) is None
+    True
+
+    >>> for entry in repeat["entry"]:
+    ...     resource = entry["resource"]
+    ...     if resource["resourceType"] == "Practitioner":
+    ...         entry["fullUrl"] = "urn:uuid:{}".format(practitioner_id)
+    ...     if resource["resourceType"] == "ServiceRequest":
+    ...         reference = "urn:uuid:{}".format(practitioner_id)
+    ...         resource["requester"]["reference"] = reference
+
+    >>> browser.post("{}/Bundle".format(fhir_url), json.dumps(repeat),
+    ...              content_type="application/json")
+    >>> response = json.loads(browser.contents)
+
+The `Practitioner` is reported as updated rather than created:
+
+    >>> [e["response"]["status"] for e in response["entry"]
+    ...  if e["fullUrl"].startswith("Practitioner/")]
+    [u'200 OK']
+
+No new Contact was created, and the existing one keeps its own FHIR id, as
+the placeholder of the `Practitioner` entry is only meaningful within the
+bundle:
+
+    >>> portal._p_jar.sync()
+    >>> contacts = [obj for obj in client.objectValues()
+    ...             if api.get_portal_type(obj) == "Contact"]
+    >>> contacts == [contact]
+    True
+    >>> fapi.get_fhir_id(contact, "Practitioner") == practitioner_id
+    False
+    >>> fapi.get_fhir_id(contact, "Practitioner") == str(
+    ...     fapi.get_uuid(api.get_uid(contact)))
+    True
+    >>> sample.getContact() == contact
+    True
+
+Nor was the Contact of the other Client modified:
+
+    >>> fapi.get_fhir_id(another_contact, "Practitioner") == practitioner_id
+    False
+
+A Contact linked to a FHIR id before, e.g. to the placeholder of a bundle
+posted when placeholders were still linked, keeps it. Link the Contact to a
+FHIR id as it was done then:
+
+    >>> legacy_id = "0a0a0a0a-2222-4333-8444-555566667777"
+    >>> fapi.set_fhir_uids(contact, Practitioner=fapi.get_uuid(legacy_id).hex)
+    >>> transaction.commit()
+    >>> fapi.get_object(legacy_id) == contact
+    True
+
+Post the bundle with another placeholder for the `Practitioner`, so it is
+matched by its external ID:
+
+    >>> legacy = json.loads(raw)
+    >>> placeholder_id = "0b0b0b0b-3333-4444-8555-666677778888"
+    >>> for entry in legacy["entry"]:
+    ...     resource = entry["resource"]
+    ...     if resource["resourceType"] == "Practitioner":
+    ...         entry["fullUrl"] = "urn:uuid:{}".format(placeholder_id)
+    ...     if resource["resourceType"] == "ServiceRequest":
+    ...         reference = "urn:uuid:{}".format(placeholder_id)
+    ...         resource["requester"]["reference"] = reference
+
+    >>> browser.post("{}/Bundle".format(fhir_url), json.dumps(legacy),
+    ...              content_type="application/json")
+    >>> response = json.loads(browser.contents)
+    >>> [e["response"]["status"] for e in response["entry"]
+    ...  if e["fullUrl"].startswith("Practitioner/")]
+    [u'200 OK']
+
+The Contact keeps the FHIR id it had, still resolves by it, and the response
+returns it:
+
+    >>> portal._p_jar.sync()
+    >>> fapi.get_fhir_id(contact, "Practitioner") == legacy_id
+    True
+    >>> fapi.get_object(legacy_id) == contact
+    True
+    >>> "Practitioner/{}".format(legacy_id) in [
+    ...     e["fullUrl"] for e in response["entry"]]
+    True
+
+The external ID of the `Practitioner` is required. Posting it without is
+rejected, and the Contact keeps the external ID it already has:
+
+    >>> for entry in repeat["entry"]:
+    ...     resource = entry["resource"]
+    ...     if resource["resourceType"] == "Practitioner":
+    ...         _ = resource.pop("identifier", None)
+
+    >>> browser.post("{}/Bundle".format(fhir_url), json.dumps(repeat),
+    ...              content_type="application/json")
+    >>> browser.headers["Status"]
+    '400 Bad Request'
+    >>> outcome = json.loads(browser.contents)
+    >>> outcome["issue"][0]["expression"]
+    [u'Practitioner.identifier']
+
+    >>> portal._p_jar.sync()
+    >>> contact.getFHIRExternalID()
+    'PRACT-DR-SULLIVAN'
 
 
 Update a manually-created counterpart (matched by MRN)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A counterpart need not have been created through the FHIR layer to be
-updated: when there is no FHIR-UID match, the ``IContentFinder`` adapter
-resolves it by a business key. ``PatientFinder`` matches a Patient by its
+updated: when there is no FHIR-UID match, the `IContentFinder` adapter
+resolves it by a business key. `PatientFinder` matches a Patient by its
 medical record number. Create a Patient manually first::
 
     >>> manual = api.create(portal.patients, "Patient", mrn=u"MRN-MANUAL",
@@ -266,8 +538,8 @@ medical record number. Create a Patient manually first::
     >>> before = len([obj for obj in portal.patients.objectValues()
     ...               if api.get_portal_type(obj) == "Patient"])
 
-Post a Patient resource carrying a *different* logical id but the same MRN,
-so it can only be matched by MRN (not by FHIR UID)::
+Post a Patient resource with the same MRN. The logical id of a resource
+POSTed on its own is ignored, so it can only be matched by MRN::
 
     >>> incoming = {
     ...     "resourceType": "Patient",
@@ -279,7 +551,10 @@ so it can only be matched by MRN (not by FHIR UID)::
     ...                  "use": "home"}],
     ...     "gender": "male",
     ...     "birthDate": "1970-01-01",
-    ...     "identifier": [{"use": "secondary", "value": "MRN-MANUAL"}],
+    ...     "identifier": [{
+    ...         "use": "secondary",
+    ...         "system": "https://fhir.senaite.org/NamingSystem/patient-mrn",
+    ...         "value": "MRN-MANUAL"}],
     ... }
     >>> browser.post("{}/Patient".format(fhir_url), json.dumps(incoming),
     ...              content_type="application/json")
@@ -287,11 +562,10 @@ so it can only be matched by MRN (not by FHIR UID)::
 
 The existing Patient is matched and updated, not duplicated::
 
-    >>> entries = response["entry"]
-    >>> entries[0]["fullUrl"].split("/")[0]
+    >>> response["resourceType"]
     u'Patient'
-    >>> entries[0]["response"]["status"]
-    u'200 OK'
+    >>> browser.headers["Status"]
+    '200 OK'
 
     >>> portal._p_jar.sync()
     >>> after = len([obj for obj in portal.patients.objectValues()
@@ -299,12 +573,13 @@ The existing Patient is matched and updated, not duplicated::
     >>> after == before
     True
 
-It is now linked to the posted resource's FHIR id, so resolving by that id
-returns the same manually-created Patient::
+It keeps its own FHIR id, and the posted id is not linked to it::
 
-    >>> match = fapi.get_object_by_fhir_uid(
-    ...     "bbbbbbbb-bbbb-5bbb-9bbb-bbbbbbbbbbbb", "Patient")
-    >>> fapi.get_uid(match) == fapi.get_uid(manual)
+    >>> response["id"] == fapi.get_fhir_id(manual, "Patient")
     True
-    >>> match.getPhone()
+    >>> fapi.get_object_by_fhir_uid(
+    ...     "bbbbbbbb-bbbb-5bbb-9bbb-bbbbbbbbbbbb", "Patient",
+    ...     default=None) is None
+    True
+    >>> manual.getPhone()
     '+61 3 9444 5555'

@@ -4,7 +4,7 @@ FHIR Specimen Read
 Verify that ``GET /senaite/@@FHIR/r5/Specimen/<id>`` returns the correct
 FHIR ``Specimen`` resource for both a **native** SENAITE AnalysisRequest
 (synthesised on-the-fly by the ``AnalysisRequestToSpecimen`` named adapter)
-and an **annotation-stored** Specimen (written by ``store_fhir_resource`` as
+and an **annotation-stored** Specimen (written by ``link_fhir_resource`` as
 a bundle POST would do).
 
 Also verifies:
@@ -15,6 +15,7 @@ Also verifies:
 - Both the 36-char dashed UUID and the 32-char hex UID forms are accepted.
 - Requests for unknown UUIDs return a ``404``.
 - ARs without a ``SamplePoint`` produce a Specimen with no ``bodySite``.
+- The ``status`` is mapped from the status of the AR.
 
 Running this test from the buildout directory:
 
@@ -114,6 +115,29 @@ Specimen resource:
     >>> spec["id"] == specimen_id
     True
 
+The ``status`` is mapped from the status of the AR. A sample that is due is
+available:
+
+    >>> spec["status"]
+    u'available'
+
+The SENAITE specimen barcode is supplied as a base64-encoded SVG attachment
+in its own extension. It uses the internal sample ID encoded as Code 128, so
+the receiving system can render it at its own printer resolution:
+
+    >>> import base64
+    >>> barcode_extensions = [extension for extension in spec["extension"]
+    ...                       if extension["url"] == (
+    ...                           "https://fhir.senaite.org/StructureDefinition/"
+    ...                           "SenaiteSpecimenBarcode")]
+    >>> len(barcode_extensions)
+    1
+    >>> barcode = barcode_extensions[0]["valueAttachment"]
+    >>> barcode["contentType"]
+    u'image/svg+xml'
+    >>> b"<svg" in base64.b64decode(barcode["data"])
+    True
+
 The ``type`` coding carries the SNOMED system code and the SampleType title:
 
     >>> spec["type"]["coding"][0]["system"]
@@ -121,10 +145,19 @@ The ``type`` coding carries the SNOMED system code and the SampleType title:
     >>> spec["type"]["coding"][0]["display"]
     u'Whole Blood'
 
-The `identifier` list carries the sample's ClientSampleID under the
-`client-sample-id` naming system, as the `secondary` identifier:
+The ``identifier`` list carries SENAITE's sample ID as the ``usual``
+identifier and, when present, the client's sample ID as a ``secondary``
+identifier:
 
-    >>> client_identifier = spec["identifier"][0]
+    >>> sample_identifier = spec["identifier"][0]
+    >>> sample_identifier["value"] == sample.getId()
+    True
+    >>> sample_identifier["use"]
+    u'usual'
+    >>> sample_identifier["system"] == (
+    ...     "https://fhir.senaite.org/NamingSystem/sample-id")
+    True
+    >>> client_identifier = spec["identifier"][1]
     >>> client_identifier["value"]
     u'EXT-WB-0042'
     >>> client_identifier["use"]
@@ -203,9 +236,9 @@ An AR created without a ``SamplePoint`` produces a Specimen whose
 Annotation-stored Specimen
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-When a Specimen is stored against an AR via ``store_fhir_resource`` (the
-path taken after a FHIR bundle POST), fetching it by its own FHIR id returns
-the stored data rather than the on-the-fly synthesis:
+When a Specimen is stored against an AR via ``link_fhir_resource`` with
+``secondary=True`` (the path taken after a FHIR bundle POST), fetching it by
+its own FHIR id returns the stored data rather than the on-the-fly synthesis:
 
     >>> stored_id = "b1234567-89ab-cdef-0123-456789abcdef"
     >>> stored_specimen = fapi.to_fhir_resource({
@@ -217,8 +250,16 @@ the stored data rather than the on-the-fly synthesis:
     ...             "display": "Serum specimen",
     ...         }]
     ...     },
+    ...     "extension": [{
+    ...         "url": "https://example.org/StructureDefinition/keep-me",
+    ...         "valueString": "preserved",
+    ...     }, {
+    ...         "url": "https://fhir.senaite.org/StructureDefinition/"
+    ...                "SenaiteSpecimenBarcode",
+    ...         "valueString": "stale",
+    ...     }],
     ... })
-    >>> fapi.store_fhir_resource(sample, stored_specimen)
+    >>> fapi.link_fhir_resource(sample, stored_specimen, secondary=True)
     >>> transaction.commit()
 
 Fetching by the stored Specimen's own FHIR id returns the annotation-backed
@@ -232,6 +273,19 @@ resource:
     u'b1234567-89ab-cdef-0123-456789abcdef'
     >>> ann["type"]["coding"][0]["display"]
     u'Serum specimen'
+
+SENAITE only owns its own extensions. The consumer's extension is kept, and
+the barcode is always the live one, never the one in the stored data:
+
+    >>> [extension["url"] for extension in ann["extension"]]
+    [u'https://example.org/StructureDefinition/keep-me',
+     u'https://fhir.senaite.org/StructureDefinition/SenaiteSpecimenBarcode']
+    >>> ann["extension"][0]["valueString"]
+    u'preserved'
+    >>> ann["extension"][1]["valueAttachment"]["contentType"]
+    u'image/svg+xml'
+    >>> "valueString" in ann["extension"][1]
+    False
 
 Once the annotation is in place, fetching by the original AR-based Specimen
 id also returns the stored resource, because the annotation store takes

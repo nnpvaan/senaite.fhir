@@ -2,6 +2,38 @@
 
 FHIR_BASE_URL = "https://fhir.senaite.org"
 FHIR_STORAGE_KEY = "senaite.fhir.storage"
+SPECIMEN_BARCODE_EXTENSION_URL = (
+    "https://fhir.senaite.org/StructureDefinition/SenaiteSpecimenBarcode"
+)
+CLIENT_EXTENSION_URL = (
+    "https://fhir.senaite.org/StructureDefinition/SenaiteClient"
+)
+# prefix of the references to the entries of the same bundle, by fullUrl
+URN_UUID_PREFIX = "urn:uuid:"
+
+# system of the codes for the details of an OperationOutcome issue
+OPERATION_OUTCOME_SYSTEM = (
+    "http://terminology.hl7.org/CodeSystem/operation-outcome"
+)
+
+# Ids of the NamingSystems of the resources' identifiers: the internal one
+# (`use="usual"`), assigned by SENAITE, and the external one
+# (`use="secondary"`), assigned by the API consumer.
+# https://fhir.senaite.org/identifiers.html
+ANALYSIS_ID_SYSTEM = "analysis-id"
+CLIENT_SAMPLE_ID_SYSTEM = "client-sample-id"
+DEVICE_ID_SYSTEM = "device-id"
+ORGANIZATION_EXTERNAL_ID_SYSTEM = "organization-external-id"
+ORGANIZATION_ID_SYSTEM = "organization-id"
+PATIENT_ID_SYSTEM = "patient-id"
+PATIENT_MRN_SYSTEM = "patient-mrn"
+PRACTITIONER_EXTERNAL_ID_SYSTEM = "practitioner-external-id"
+PRACTITIONER_ID_SYSTEM = "practitioner-id"
+SAMPLE_ID_SYSTEM = "sample-id"
+
+# Key of the content dict that IFHIRToContent converters use to hand over the
+# secondary FHIR resources of the object being created or updated
+SECONDARY_RESOURCES_KEY = "_fhir_secondary_resources"
 
 # Mapping of FHIR resource type -> SENAITE portal type for objects that carry
 # a separate FHIR resource ID (e.g. Patient, Specimen, etc.)
@@ -115,6 +147,27 @@ OBSERVATION_STATUSES = (
     (None, "registered")
 )
 
+SPECIMEN_STATUSES = (
+    # mapping between Sample status and Specimen's FHIR statuses
+    # FHIR ValueSet: available | unavailable | unsatisfactory |
+    #                entered-in-error
+    # https://hl7.org/fhir/R5/valueset-specimen-status.html
+    ("invalid", "entered-in-error"),
+    ("rejected", "unsatisfactory"),
+    ("cancelled", "unavailable"),
+    # Default status if no match
+    (None, "available"),
+)
+
+# Elements of a secondary FHIR resource that are owned by SENAITE. The stored
+# snapshot keeps what the consumer submitted, but these elements are always
+# taken from the live content when the resource is read. For `extension`,
+# only the extensions SENAITE synthesizes are owned (matched by url): the
+# others in the snapshot are kept
+SERVER_OWNED_ELEMENTS = (
+    ("Specimen", ("identifier", "status", "extension")),
+)
+
 ANALYSIS_REPORTABLE_STATUSES = (
     # Analyses that are in this status will be reported as Observations
     "to_be_verified",
@@ -148,4 +201,18 @@ DEFAULT_BUNDLE_PAGE_COUNT = 10
 
 WORKSHEET_CAPACITY_EXTENSION = (
     "https://fhir.senaite.org/StructureDefinition/WorksheetCapacity"
+)
+
+# Maps the resource type each search endpoint matches on to the `_include`
+# specs it supports, along with the reference field each spec resolves. They
+# are declared per resource type because a reference field only makes sense
+# for the resource the endpoint matches on
+INCLUDE_REFERENCE_FIELDS = (
+    ("ServiceRequest", {
+        "Patient:subject": "subject",
+        "Specimen:specimen": "specimen",
+    }),
+    ("DiagnosticReport", {
+        "Observation:result": "result",
+    }),
 )

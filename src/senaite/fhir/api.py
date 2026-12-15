@@ -16,10 +16,21 @@ from Products.CMFCore.permissions import ModifyPortalContent
 from senaite.fhir import logger
 from senaite.fhir.catalog import FHIR_CATALOG
 from senaite.fhir.config import ANALYSIS_REPORTABLE_STATUSES
+from senaite.fhir.config import FHIR_BASE_URL
 from senaite.fhir.config import FHIR_RESOURCE_TO_PORTAL_TYPE
 from senaite.fhir.config import FHIR_STORAGE_KEY
+from senaite.fhir.config import SECONDARY_RESOURCES_KEY
+from senaite.fhir.config import SERVER_OWNED_ELEMENTS
 from senaite.fhir.config import SYSTEM_CODES
+from senaite.fhir.exceptions import AmbiguousReferenceError
 from senaite.fhir.exceptions import FHIRAPIError
+from senaite.fhir.exceptions import IdentifierValidationError
+from senaite.fhir.exceptions import InvalidReferenceError
+from senaite.fhir.exceptions import LogicalIdValidationError
+from senaite.fhir.exceptions import ReferenceNotFoundError
+from senaite.fhir.exceptions import ReferenceValidationError
+from senaite.fhir.exceptions import ResourceValidationError
+from senaite.fhir.interfaces import IBundleResource
 from senaite.fhir.interfaces import IContentActionToFHIR
 from senaite.fhir.interfaces import IContentFinder
 from senaite.fhir.interfaces import IContentToFHIR
@@ -29,6 +40,7 @@ from senaite.fhir.interfaces import IFHIRToContent
 from zope.annotation.interfaces import IAnnotations
 from zope.component import getUtility
 from zope.component import queryAdapter
+from zope.deprecation import deprecate
 from zope.interface import alsoProvides
 
 
@@ -54,6 +66,12 @@ def is_fhir_resource(obj):
     """Returns whether the thing is a FHIR Resource object
     """
     return IFHIRResource.providedBy(obj)
+
+
+def is_fhir_bundle(obj):
+    """Returns whether the thing is a FHIR Bundle resource
+    """
+    return IBundleResource.providedBy(obj)
 
 
 def is_reportable(analysis):
@@ -382,12 +400,6 @@ def get_object_by_fhir_uid(fhir_uid, portal_type=None, default=_marker):
     if secondary:
         return api.get_object(secondary[0])
 
-        # fall back to any other resource type the object carries alongside
-        # its own portal_type/default resource type (e.g. an Analysis' own
-        # "ServiceRequest" uid, distinct from its "Observation" identity)
-        if fhir_uid in uids.values():
-            return api.get_object(brain)
-
     if default is _marker:
         fail("No object found for FHIR UID {}".format(fhir_uid))
     return default
@@ -412,12 +424,30 @@ def get_object(thing, default=_marker):
         ``FHIRAPIError`` is raised
     :returns: the resolved content object, or ``default``
     """
+    # the id of a bundle entry is a placeholder only meaningful within its
+    # bundle: resolve it to the object the entry was resolved to while
+    # processing the bundle, never through the FHIR catalog
+    bundle = thing.get("_bundle") if is_fhir_resource(thing) else None
+    if bundle:
+        obj = bundle.get_object(thing)
+        if obj:
+            return obj
+        if default is _marker:
+            fail(msg="Not Found", status=404)
+        return default
+
     # a FHIR resource: resolve its counterpart, narrowed to the mapped type.
     # This must be checked before the ``is_uuid`` branch below, as a resource
     # also satisfies ``is_uuid`` (its id is a UUID) and would otherwise be
     # searched across all portal types, resolving e.g. a Specimen to the
     # AnalysisRequest that cross-references its UID instead of a SampleType.
     if is_fhir_resource(thing):
+        # a resource without id, e.g. one POSTed directly, has no counterpart
+        # linked yet
+        if not thing.id:
+            if default is _marker:
+                fail(msg="Not Found", status=404)
+            return default
         fhir_uid = get_uid(thing)
         portal_type = get_portal_type(thing)
         return get_object_by_fhir_uid(fhir_uid, portal_type, default=default)
@@ -460,6 +490,11 @@ def find_object_for(resource, default=_marker):
     AnalysisRequest instead of to its SampleType counterpart. Callers can rely
     on the result being of the mapped portal type without knowing any of these
     FHIR-to-SENAITE mapping details.
+
+    The id of a bundle entry is a placeholder only meaningful within its
+    bundle, so the first step does not search the FHIR catalog for it: it
+    only resolves to the object the entry was already resolved to while
+    processing that same bundle (see ``get_object``).
 
     This is used by the bundle POST endpoint to resolve existing content
     (so it gets updated instead of duplicated) before falling back to create.
@@ -553,26 +588,16 @@ def to_fhir_resource(thing, default=_marker, resource_type=None):
             fail(msg="Not Found", status=404)
         return default
 
-    # When the caller requested a specific resource type that differs from the
-    # object's primary type, try the annotation store first before falling
-    # through to the ContentToFHIR adapter
-    if resource_type and resource_type != get_resource_type(obj):
-        stored = get_stored_fhir_resource(obj, resource_type)
-        if stored:
-            return stored
-        # Try a named IContentToFHIR adapter for this specific resource type
-        # (e.g. "Specimen" on an AnalysisRequest)
-        named = queryAdapter(obj, IContentToFHIR, name=resource_type)
-        if named:
-            result = named.to_fhir_resource()
-            if result:
-                return result
-        if default is _marker:
-            fail(msg="Not Found", status=404)
-        return default
+    # rely on the unnamed adapter if resource type matches with object's
+    obj_rtype = get_resource_type(obj)
+    if not resource_type or obj_rtype == resource_type:
+        # rely on default's IContentToFHIR adapter
+        # TODO: We might consider to make all IContentToFHIR as named adapters
+        adapter = queryAdapter(obj, IContentToFHIR)
+    else:
+        # rely on named IContentToFHIR adapter
+        adapter = queryAdapter(obj, IContentToFHIR, name=resource_type)
 
-    # get the ContentToFHIR adapter
-    adapter = queryAdapter(obj, IContentToFHIR)
     if not adapter:
         if default is _marker:
             fail(msg="Type is not supported: %r" % obj)
@@ -627,6 +652,18 @@ def to_content_dict(resource, default=_marker):
     return adapter.to_content_dict()
 
 
+def validate(resource):
+    """Raises a ResourceValidationError if the resource violates any of the
+    validation rules of its IFHIRToContent converter
+
+    :param resource: the incoming FHIR resource to validate
+    """
+    adapter = queryAdapter(resource, IFHIRToContent)
+    if not adapter:
+        raise ValueError("Missing IFHIRToContent adapter for %r" % resource)
+    adapter.validate()
+
+
 def can_create_or_update(resource):
     """Returns whether the creation of counterpart objects for the given
     resources is supported
@@ -651,6 +688,188 @@ def can_create_or_update(resource):
     return True
 
 
+def to_naming_system_url(system_id):
+    """Returns the canonical NamingSystem URI for an identifier namespace
+
+    `system_id` is the NamingSystem id as published in the implementation
+    guide, e.g. `sample-id`, `analysis-id` or `client-sample-id`. The URI it
+    builds is what a FHIR `Identifier.system` has to carry for a consumer to
+    tell one namespace from another, so it serves both to stamp outgoing
+    identifiers and to check the system of the incoming ones.
+    https://fhir.senaite.org/identifiers.html
+    """
+    return "%s/NamingSystem/%s" % (FHIR_BASE_URL, system_id)
+
+
+def validate_identifiers(resource):
+    """Raises an IdentifierValidationError if the identifiers of the incoming
+    resource do not follow the identifiers pattern. A resource whose type
+    supports no external identifier cannot carry any identifier at all,
+    whatever its `use`
+    https://fhir.senaite.org/identifiers.html
+
+    :param resource: the incoming FHIR resource to validate
+    """
+    if not resource.external_id_system:
+        validate_no_identifier(resource)
+        return
+
+    validate_internal_identifier(resource)
+    validate_external_identifier(resource)
+
+
+def validate_no_identifier(resource):
+    """Raises an IdentifierValidationError if the resource carries any
+    identifier at all, whatever its `use`. For resources that support no
+    identifier, such as ServiceRequest
+
+    :param resource: the incoming FHIR resource to validate
+    """
+    if resource.identifier:
+        msg = "Cannot specify any identifier in {}".format(
+            resource.resourceType)
+        raise IdentifierValidationError(resource, msg)
+
+
+def validate_no_logical_id(resource):
+    """Raises a LogicalIdValidationError if the bundle entry of the resource
+    carries a `resource.id`. The logical id is assigned by SENAITE: a POSTed
+    entry is only identified by the placeholder of its `fullUrl`, which the
+    other entries of the bundle refer to
+
+    :param resource: the FHIR resource of a bundle entry
+    """
+    bundle = resource.get("_bundle")
+    if not bundle:
+        return
+    index = bundle.get_entry_index(resource)
+    if index is None:
+        return
+    entry = bundle["entry"][index]
+    if "id" in (entry.get("resource") or {}):
+        raise LogicalIdValidationError(index)
+
+
+def resolve_reference(resource, reference, resource_type, expression,
+                      allow_existing=True):
+    """Resolves a Reference held by the given bundle entry resource
+
+    A `urn:uuid:<id>` reference points to the entry of the same bundle whose
+    `fullUrl` is exactly the reference. A `{Resource}/{id}` reference points to
+    an existing object, by the FHIR id SENAITE returned in the `fullUrl` of a
+    bundle response, and is ambiguous if the same bundle has an entry of that
+    resource type as well. Neither falls back to the other.
+
+    :param resource: the FHIR resource of a bundle entry holding the reference
+    :param reference: the Reference data type to resolve
+    :param resource_type: the resource type the reference must point to
+    :param expression: FHIRPath expression of the reference element
+    :param allow_existing: whether a reference to an existing object is valid
+    :returns: the FHIR resource of the bundle entry for a `urn:uuid:<id>`
+        reference, or the existing object for a `{Resource}/{id}` reference
+    :raises ReferenceValidationError: if the reference cannot be resolved
+    """
+    value = (reference.reference if reference else None) or ""
+    if not value:
+        raise ResourceValidationError(
+            "%s is required" % expression, expression=[expression],
+            code="required")
+
+    if reference.is_urn_uuid():
+        bundle = resource.get("_bundle")
+        entry = bundle.get_raw_entry(value) if bundle else None
+        if not entry:
+            raise ReferenceValidationError(
+                "No entry with fullUrl '%s' in this Bundle" % value,
+                expression)
+
+        entry_type = (entry.get("resource") or {}).get("resourceType") or ""
+        if entry_type != resource_type:
+            raise ReferenceValidationError(
+                "The entry with fullUrl '%s' is a '%s', not a %s"
+                % (value, entry_type, resource_type), expression)
+
+        return bundle.get_entry_by_full_url(value)
+
+    if not allow_existing:
+        raise InvalidReferenceError(resource_type, expression)
+
+    obj = None
+    if value.startswith("%s/" % resource_type):
+        uid = reference.UID()
+        obj = get_object(uid, default=None) if uid else None
+        portal_type = dict(FHIR_RESOURCE_TO_PORTAL_TYPE).get(resource_type)
+        if obj and api.get_portal_type(obj) != portal_type:
+            obj = None
+
+    if not obj:
+        raise ReferenceNotFoundError(value, resource_type, expression)
+
+    # ambiguous if the bundle has an entry of that resource type too
+    bundle = resource.get("_bundle")
+    entries = bundle.get("entry") if bundle else None
+    for entry in entries or []:
+        entry_type = (entry.get("resource") or {}).get("resourceType")
+        if entry_type == resource_type:
+            raise AmbiguousReferenceError(value, resource_type, expression)
+
+    return obj
+
+
+def validate_internal_identifier(resource):
+    """Raises an IdentifierValidationError if the resource carries an
+    internal (usual) identifier. These are assigned by SENAITE only after
+    creation and can never be supplied by the API consumer
+
+    :param resource: the incoming FHIR resource to validate
+    """
+    object_id = resource.get_object_id()
+    if object_id:
+        msg = (
+            "Cannot specify usual identifier externally in incoming {}:{}"
+        ).format(resource.resourceType, object_id.value)
+        raise IdentifierValidationError(resource, msg)
+
+
+def validate_external_identifier(resource):
+    """Raises an IdentifierValidationError if any of the identifiers of the
+    resource other than the internal (usual) one is not an external one, with
+    `use="secondary"` and the NamingSystem its type supports. A resource can
+    only carry external identifiers of that system, whatever their position
+
+    The internal (usual) identifier is validated by
+    `validate_internal_identifier`
+
+    :param resource: the incoming FHIR resource to validate
+    """
+    system = to_naming_system_url(resource.external_id_system)
+    identifiers = getattr(resource, "identifier", None) or []
+    for identifier in identifiers:
+        if identifier.use == "usual":
+            continue
+
+        if not identifier.use:
+            msg = "Missing identifier use in {}".format(resource.resourceType)
+            raise IdentifierValidationError(resource, msg)
+
+        if identifier.use != "secondary":
+            msg = (
+                "Unsupported identifier use in {}: {}"
+            ).format(resource.resourceType, identifier.use)
+            raise IdentifierValidationError(resource, msg)
+
+        if not identifier.system:
+            msg = "Missing identifier system in {}".format(
+                resource.resourceType)
+            raise IdentifierValidationError(resource, msg)
+
+        if identifier.system != system:
+            msg = (
+                "Unsupported identifier system in {}: {}"
+            ).format(resource.resourceType, identifier.system)
+            raise IdentifierValidationError(resource, msg)
+
+
 def update(obj, resource):
     """Updates an existing object with the data carried by the FHIR resource.
 
@@ -665,6 +884,9 @@ def update(obj, resource):
     """
     # convert the resource to a dict suitable for updating AT/DX contents
     data = to_content_dict(resource)
+
+    # get the secondary FHIR resources to be linked to the object, if any
+    resources = get_secondary_resources(data)
 
     # loop through data and set field values
     fields = api.get_fields(obj)
@@ -691,9 +913,40 @@ def update(obj, resource):
 
     # link the FHIR resource to the obj
     link_fhir_resource(obj, resource)
+
+    # link the secondary FHIR resources to the object
+    for secondary in resources:
+        link_fhir_resource(obj, secondary, secondary=True)
+
     # re-catalog the object
     obj.reindexObject()
     return obj
+
+
+def get_secondary_resources(data):
+    """Returns the secondary FHIR resources declared in the given content dict.
+
+    Converters use the ``_fhir_secondary_resources`` key of the content dict
+    (``SECONDARY_RESOURCES_KEY``) to hand over the resources that have to be
+    linked to the object alongside the primary one, e.g. the ``Specimen`` of a
+    ``ServiceRequest``, which has no counterpart content type in SENAITE.
+
+    A single resource is accepted as well as a list of them. This is not just
+    for convenience: FHIR resources are ``dict`` subclasses, so iterating a
+    bare resource would silently yield its keys instead of the resource itself.
+
+    The content dict is left untouched. The key is not a content field name --
+    field names are public, and always come with an accessor and a mutator --
+    so it is simply ignored when the rest of the dict is applied.
+
+    :param data: the content dict to read the secondary resources from
+    :returns: the list of secondary FHIR resources, empty when there are none
+    :rtype: list
+    """
+    resources = data.get(SECONDARY_RESOURCES_KEY) or []
+    if is_fhir_resource(resources):
+        return [resources]
+    return list(filter(is_fhir_resource, resources))
 
 
 def create(resource):
@@ -716,6 +969,9 @@ def create(resource):
     # get the content dict
     data = to_content_dict(resource)
 
+    # get the secondary FHIR resources to be linked to the object, if any
+    resources = get_secondary_resources(data)
+
     # create the object
     portal_type = data.pop("portal_type")
     container = data.pop("parent_path")
@@ -732,10 +988,14 @@ def create(resource):
     # link the FHIR resource to the obj
     link_fhir_resource(obj, resource)
 
+    # link the secondary FHIR resources to the object
+    for secondary in resources:
+        link_fhir_resource(obj, secondary, secondary=True)
+
     return obj
 
 
-def link_fhir_resource(obj, resource):
+def link_fhir_resource(obj, resource, secondary=False):
     """Links a FHIR resource to the given SENAITE object.
 
     Marks the object with ``IFHIRContent`` and records the resource's UID in
@@ -745,9 +1005,23 @@ def link_fhir_resource(obj, resource):
     unless that slot already holds a snapshot of a *different* resource type,
     in which case it is left untouched (see below).
 
+    A resource without id is given the id the object already has for its
+    resource type, or else the object's own UID (see `get_fhir_id`). So is
+    the resource of a bundle entry, whose id is only a placeholder within the
+    bundle and is never linked.
+
+    Pass `secondary=True` for a resource that has no counterpart content type
+    in SENAITE, e.g. the `Specimen` of an AnalysisRequest. There is no live
+    content to rebuild such a resource from, so it is snapshotted in the
+    type-keyed `resources` slot instead of `data`, and `get_fhir_resource`
+    serves it back from there. Resources that *do* have a counterpart must not
+    be stored there: they are always re-synthesized by their `IContentToFHIR`
+    adapter, and a stale snapshot would shadow the live one.
+
     :param obj: the content object to link the resource to
     :param resource: the FHIR resource to link
-    :raises ValueError: if ``resource`` is not a FHIR resource
+    :param secondary: whether the resource has no counterpart content type
+    :raises ValueError: if `resource` is not a FHIR resource
     """
     if not is_fhir_resource(resource):
         raise ValueError("Type not supported: {}".format(repr(type(resource))))
@@ -757,13 +1031,48 @@ def link_fhir_resource(obj, resource):
     if not IFHIRContent.providedBy(obj):
         alsoProvides(obj, IFHIRContent)
 
-    # get the uid and resourceType
-    resource_uid = get_uid(resource)
+    # a resource without id, e.g. one POSTed directly, is identified by the
+    # id the object already has for its type, or else by the object's UID
     resource_type = resource.resourceType
+    if not resource.id:
+        fhir_id = get_fhir_id(obj, resource_type=resource_type)
+        resource["id"] = fhir_id or str(get_uuid(obj))
+
+    # get the uid
+    resource_uid = get_uid(resource)
+
+    # the id of a bundle entry is a placeholder only meaningful within its
+    # bundle (see `bundle.get_entry_id`): keep track of the object for the
+    # other entries of the bundle, but never link the placeholder to it. The
+    # counterpart resource keeps the id the object already has for its type,
+    # or else is identified by the object's own UID
+    bundle = resource.get("_bundle")
+    if bundle:
+        bundle.set_object(resource, obj)
+        resource_uid = get_fhir_uid(obj, resource_type=resource_type)
+        resource_uid = resource_uid or api.get_uid(obj)
 
     # link the resource's UID to the given object
     kwargs = {resource_type: resource_uid}
     set_fhir_uids(obj, **kwargs)
+
+    annotation = get_fhir_storage(obj)
+
+    # snapshot of the resource, identified by the uid linked to the object
+    data = resource.to_dict()
+    data["id"] = str(get_uuid(resource_uid))
+
+    if secondary:
+        # Snapshot the resource in the type-keyed ``resources`` slot. It is the
+        # only source of truth for this resource, so ``get_fhir_resource``
+        # serves it back from here rather than from an IContentToFHIR adapter.
+        # Reassign "resources" as a whole, for the same reason as in
+        # ``set_fhir_uids``: mutating the nested dict in place does not mark
+        # the PersistentDict as changed, so the write can get lost.
+        resources = dict(annotation.get("resources") or {})
+        resources[resource_type] = data
+        annotation["resources"] = resources
+        return
 
     # TODO Remove (kept for backwards compatibility)
     # assign the FHIR UID, along with current data so we can always use the
@@ -773,10 +1082,9 @@ def link_fhir_resource(obj, resource):
     # ServiceRequest, linked when an Instrument is assigned, and an incoming
     # Observation result), so whichever resource type got there first keeps
     # it; only overwrite when the slot is empty or already of this same type.
-    annotation = get_fhir_storage(obj)
     existing_type = (annotation.get("data") or {}).get("resourceType")
     if not existing_type or existing_type == resource_type:
-        annotation["data"] = resource.to_dict()
+        annotation["data"] = data
 
 
 def slugify(value, repl="-"):
@@ -812,30 +1120,17 @@ def get_system_code(resource_type, default=_marker):
     return default
 
 
+@deprecate("Use link_fhir_resource(obj, resource, secondary=True) instead")
 def store_fhir_resource(obj, resource):
     """Persists a secondary FHIR resource against a SENAITE object.
-
-    Use this when a FHIR resource type has no direct SENAITE content
-    counterpart but must survive round-trips through the API (e.g. a Specimen
-    stored on an AnalysisRequest). The resource dict is written into a
-    type-keyed slot under ``fhir_storage["resources"]`` and its UID is linked
-    via ``set_fhir_uids`` so the FHIR catalog can resolve it back.
 
     :param obj: content object, catalog brain or UID
     :param resource: the FHIR resource to store
     """
-    if not is_fhir_resource(resource):
-        raise ValueError("Type not supported: {}".format(repr(type(resource))))
-
-    resource_type = resource.resourceType
-    uid = get_uid(resource)
-
-    storage = get_fhir_storage(obj)
-    storage.setdefault("resources", {})[resource_type] = resource.to_dict()
-
-    set_fhir_uids(obj, **{resource_type: uid})
+    return link_fhir_resource(api.get_object(obj), resource, secondary=True)
 
 
+@deprecate("Use get_fhir_resource instead")
 def get_stored_fhir_resource(obj, resource_type):
     """Returns a previously stored secondary FHIR resource from the object's
     annotation storage, or ``None`` when none is found.
@@ -855,6 +1150,99 @@ def get_stored_fhir_resource(obj, resource_type):
     if not data:
         return None
     return to_fhir_resource(data, default=None)
+
+
+def get_server_owned_elements(obj, resource_type):
+    """Returns the elements of a secondary FHIR resource that are owned by
+    SENAITE, synthesized from the live content of the given object.
+
+    These are the elements a consumer cannot supply (e.g. the internal
+    Sample ID of a Specimen) or that SENAITE keeps up to date afterwards (e.g.
+    the Specimen status), so they must never be served from the snapshot
+    stored by `link_fhir_resource`. Which elements are owned by SENAITE for
+    each resource type is defined in `SERVER_OWNED_ELEMENTS`.
+
+    :param obj: the content object the resource is linked to
+    :param resource_type: FHIR resource type, e.g. `"Specimen"`
+    :returns: dict of element name to value, empty if none
+    """
+    keys = dict(SERVER_OWNED_ELEMENTS).get(resource_type)
+    if not keys:
+        return {}
+
+    live = to_fhir_resource(obj, default=None, resource_type=resource_type)
+    if not live:
+        return {}
+
+    return dict([(key, live[key]) for key in keys if live.get(key)])
+
+
+def merge_extensions(extensions, owned):
+    """Returns the given extensions with the ones owned by SENAITE in place
+    of those with the same url, and the rest added at the end
+
+    :param extensions: list of extension dicts, e.g. those of a snapshot
+    :param owned: list of extension dicts owned by SENAITE
+    :returns: list of extension dicts
+    """
+    urls = [extension.get("url") for extension in owned]
+    kept = [extension for extension in extensions or []
+            if extension.get("url") not in urls]
+    return kept + list(owned)
+
+
+def get_fhir_resource(obj, resource_type=None, default=_marker):
+    """Returns the FHIR resource of the given type linked to the given object.
+
+    Secondary resources -- those without a counterpart content type in SENAITE,
+    e.g. the ``Specimen`` of an AnalysisRequest -- are served from the snapshot
+    that ``link_fhir_resource`` keeps in the object's annotation storage, as
+    there is no live content to rebuild them from. The elements owned by
+    SENAITE (see `get_server_owned_elements`) are the exception: they are
+    always taken from the live content, overriding the snapshot.
+
+    Any other resource type is synthesized from live content through its
+    ``IContentToFHIR`` adapter (see ``to_fhir_resource``), so it always
+    reflects the current state of the object rather than the payload that
+    happened to create it.
+
+    :param obj: content object, catalog brain, SENAITE UID or FHIR UID/id
+    :param resource_type: FHIR resource type to return; defaults to the
+        resource type associated to the object (see ``get_resource_type``)
+    :param default: value to return instead of raising on failure
+    :returns: the FHIR resource, or ``default``
+    """
+    # resolve the object, also when a bare FHIR id/UID was passed in
+    obj = get_object(obj, default=None)
+    if not obj:
+        if default is _marker:
+            fail(msg="Not Found", status=404)
+        return default
+
+    # default to the resource type associated to the object
+    if not resource_type:
+        resource_type = get_resource_type(obj)
+
+    # look for a stored secondary resource first, reading the annotation
+    # directly so the storage is not created on read
+    storage = IAnnotations(obj).get(FHIR_STORAGE_KEY) or {}
+    stored = (storage.get("resources") or {}).get(resource_type)
+    if stored:
+        # complete the snapshot with the elements owned by SENAITE, e.g. the
+        # internal Sample ID of a Specimen, that a consumer cannot supply
+        data = dict(stored)
+        owned = get_server_owned_elements(obj, resource_type)
+        # SENAITE only owns the extensions it synthesizes, not the whole list:
+        # keep the ones the consumer sent
+        extensions = owned.pop("extension", None)
+        data.update(owned)
+        if extensions:
+            data["extension"] = merge_extensions(
+                data.get("extension"), extensions)
+        return to_fhir_resource(data, default=default)
+
+    # rely on the IContentToFHIR adapter for the requested resource type
+    return to_fhir_resource(obj, default=default, resource_type=resource_type)
 
 
 def generate_UUID():
